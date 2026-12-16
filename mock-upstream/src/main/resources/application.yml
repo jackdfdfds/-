@@ -1,0 +1,6 @@
+spring:
+  application:
+    name: mock-upstream
+
+server:
+  port: 18081
