@@ -2,7 +2,7 @@
 
 一个用 Java 21、Spring WebFlux 和 Spring AI 逐步搭建大模型安全网关的练习项目。先让本地服务模拟模型输出，再学习网关转发、限流、隐私保护和工具授权。
 
-**当前进度**　[SG-002 · 六段 SSE 输出已实现，查看验收记录](docs/lessons/SG-002.md#验收记录)
+**本次练习**　[SG-003 · 用 Spring Cloud Gateway 转发 SSE](docs/lessons/SG-003.md)
 
 **复习方法**　先读需求，再独立实现。运行验收命令后，尝试回答每课末尾的问题，最后展开参考答案。
 
@@ -12,8 +12,9 @@
 | --- | --- | --- |
 | [SG-001 · 启动第一个 WebFlux 服务](docs/lessons/SG-001.md) | 为什么没有直接引入 Netty 却能启动它？为什么根路径返回 404 也可能验收通过？ | 已通过 · [查看当时的项目](https://github.com/jackdfdfds/-/tree/ea06434355a428dec3d3efae9672d0697fb864e4/mock-upstream) |
 | [SG-002 · 模拟 SSE 流式输出](docs/lessons/SG-002.md) | 单线程处理三个各等待 5 秒的请求，为什么有时要 15 秒，有时只要 5 秒？ | 本地功能验证通过，待对齐 Java 21 编译目标 |
+| [SG-003 · 网关转发 SSE](docs/lessons/SG-003.md) | 网关如何把外部路径映射到上游路径？怎样证明响应仍是逐段返回的？ | 已布置，待实现与验收 |
 
-SG-002 的接口和测试已在本地完成。当前远端的 [mock-upstream](mock-upstream/) 仍是 SG-001 的启动工程，仅从这个版本克隆无法复现聊天接口。课程进度和源码发布进度分别记录。
+SG-003 使用本地已经完成的 SG-002 接口。当前远端的 [mock-upstream](mock-upstream/) 仍是 SG-001 的启动工程。若从此版本重新克隆，请先按 [SG-002](docs/lessons/SG-002.md) 准备好上游，已有接口可直接复用。
 
 ## 按问题查资料
 
