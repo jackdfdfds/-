@@ -3,4 +3,5 @@ spring:
     name: mock-upstream
 
 server:
+  address: 127.0.0.1
   port: 18081

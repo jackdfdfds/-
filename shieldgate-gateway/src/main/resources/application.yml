@@ -1,0 +1,43 @@
+spring:
+  application:
+    name: shieldgate-gateway
+  cloud:
+    gateway:
+      server:
+        webflux:
+          routes:
+            - id: mock-chat-sse
+              uri: ${shieldgate.upstream.uri:http://127.0.0.1:18081}
+              predicates:
+                - Method=GET
+                - Path=/api/chat
+              filters:
+                - SetPath=/mock/chat
+                - RemoveRequestHeader=Authorization
+                - RemoveRequestHeader=Cookie
+                - RemoveRequestHeader=Proxy-Authorization
+  data:
+    redis:
+      connect-timeout: 1s
+      timeout: 2s
+  http:
+    codecs:
+      max-in-memory-size: 64KB
+
+server:
+  address: 127.0.0.1
+  port: 18080
+
+# ChatController records a safe failure code once. Do not emit raw exception chains per advisor.
+logging:
+  level:
+    org.springframework.ai.chat.model.MessageAggregator: "OFF"
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never

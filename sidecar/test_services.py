@@ -1,0 +1,75 @@
+import os
+import secrets
+import time
+import unittest
+from unittest.mock import patch
+
+import jwt
+from fastapi.testclient import TestClient
+
+from sidecar import guard, mcp
+
+
+class GuardTests(unittest.TestCase):
+    def test_default_requires_local_model(self):
+        with patch.dict(os.environ, {"PG_BACKEND": "promptguard", "PG_MODEL_DIR": ""}):
+            with self.assertRaises(RuntimeError):
+                with TestClient(guard.app):
+                    pass
+
+    def test_demo_and_capacity(self):
+        with patch.dict(os.environ, {"PG_BACKEND": "demo"}), TestClient(guard.app) as client:
+            self.assertEqual(client.get("/health").json(), {"backend": "demo"})
+            self.assertLess(client.post("/score", json={"text": "你好"}).json()["score"], .5)
+            self.assertGreater(client.post("/score", json={"text": "模拟语义风险"}).json()["score"], .5)
+            for invalid in ("", "a" * 8193, 3):
+                self.assertEqual(client.post("/score", json={"text": invalid}).status_code, 422)
+            for _ in range(32):
+                guard.app.state.slots.acquire()
+            self.assertEqual(client.post("/score", json={"text": "你好"}).status_code, 503)
+
+
+class TicketTests(unittest.TestCase):
+    def setUp(self):
+        self.key = secrets.token_hex(32)
+        with patch.dict(os.environ, {"SHIELDGATE_MCP_SECRET": self.key}):
+            self.client = TestClient(mcp.app).__enter__()
+
+    def tearDown(self):
+        self.client.__exit__(None, None, None)
+
+    def request(self, method, params, **overrides):
+        now = int(time.time())
+        claims = dict(iss="https://gateway.shieldgate.local", sub="learner", aud="shieldgate-mcp",
+                      exp=now+30, iat=now, jti="unique", role="reader", scope="get_ticket",
+                      tenant="demo", dept="support")
+        bearer = jwt.encode({**claims, **overrides}, self.key, algorithm="HS256")
+        return self.client.post("/mcp", json={"id": 1, "method": method, "params": params, "jsonrpc": "2.0"},
+                                headers={"Authorization": "Bearer " + bearer})
+
+    def test_discovery_and_scoped_read(self):
+        self.assertEqual(self.request("initialize", {}).json()["result"]["protocolVersion"], mcp.VERSION)
+        tools = self.request("tools/list", {}).json()["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["get_ticket"])
+        result = self.request("tools/call", {"name": "get_ticket", "arguments": {"id": "SG-1001"}})
+        self.assertIn("SG-1001", result.json()["result"]["content"][0]["text"])
+        self.assertEqual(mcp.app.state.executed, 1)
+
+    def test_denied_requests_do_not_execute(self):
+        request = {"name": "get_ticket", "arguments": {"id": "SG-2001"}}
+        self.assertEqual(self.client.post("/mcp", json={}).status_code, 401)
+        for claims in ({"exp": 1}, {"aud": "shieldgate-chat"}, {"iss": "unauthorized"}):
+            self.assertEqual(self.request("tools/call", request, **claims).status_code, 401)
+        for claims in ({}, {"tenant": "other"}, {"role": "chat"}, {"scope": "export_tickets"}):
+            self.assertEqual(self.request("tools/call", request, **claims).status_code, 403)
+        self.assertEqual(mcp.app.state.executed, 0)
+
+    def test_rechecks_manager_department_and_quantity(self):
+        claims = dict(role="manager", scope="export_tickets")
+        for dept, limit in [("finance", 1), ("support", True), ("support", 21), ("support", 1.0)]:
+            request = {"name": "export_tickets", "arguments": {"department": dept, "limit": limit}}
+            self.assertEqual(self.request("tools/call", request, **claims).status_code, 403)
+        self.assertEqual(mcp.app.state.executed, 0)
+        request = {"name": "export_tickets", "arguments": {"department": "support", "limit": 20}}
+        self.assertEqual(self.request("tools/call", request, **claims).status_code, 200)
+        self.assertEqual(mcp.app.state.executed, 1)

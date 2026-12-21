@@ -1,0 +1,12 @@
+# Optional Redis for a fresh workstation. Skip this service if a Redis instance already exists.
+name: shieldgate
+services:
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:${SHIELDGATE_REDIS_PORT:-16379}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10

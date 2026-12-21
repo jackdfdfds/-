@@ -1,0 +1,201 @@
+"""Run from the project root: python -m scripts.lab demo --redis-port 16379."""
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import time
+
+import httpx
+import jwt
+import redis
+
+ROOT = Path(__file__).resolve().parents[1]
+HOST = "127.0.0.1"
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind((HOST, 0))
+        return sock.getsockname()[1]
+
+
+def payload(text, **options):
+    return {"stream": True, "messages": [{"role": "user", "content": text}], **options}
+
+
+def events(response):
+    for line in response.iter_lines():
+        if line.startswith("data:"):
+            value = line[5:].strip()
+            yield value if value == "[DONE]" else json.loads(value)
+
+
+def content(frame):
+    if isinstance(frame, dict) and frame.get("choices"):
+        return frame["choices"][0]["delta"].get("content", "")
+    return ""
+
+
+class Lab:
+    """Only starts and stops its own four loopback children. Redis is external."""
+
+    def __init__(self, args):
+        self.args = args
+        self.client = httpx.Client(timeout=30, trust_env=False)
+        self.redis = redis.Redis(host=HOST, port=args.redis_port, password=os.getenv("SPRING_DATA_REDIS_PASSWORD"),
+                                 decode_responses=True, socket_connect_timeout=2, socket_timeout=3)
+        self.children = {}
+        self.secret = secrets.token_hex(32)
+        self.mcp_secret = secrets.token_hex(32)
+        self.model = "lab-" + secrets.token_hex(8)
+        self.directory = ROOT / ".local" / self.model
+        self.directory.mkdir(parents=True)
+        self.ports = {}
+
+    def start(self, name, command, **variables):
+        port = self.ports.setdefault(name, free_port())
+        env = {k: v for k, v in os.environ.items() if not k.startswith(
+            ("SPRING_", "SHIELDGATE_", "PG_", "SERVER_", "MANAGEMENT_", "SG_TEST_"))}
+        env.update({k: str(v) for k, v in variables.items()})
+        args = [str(arg).replace("{port}", str(port)) for arg in command]
+        with (self.directory / f"{name}.log").open("ab") as out:
+            self.children[name] = subprocess.Popen(
+                args, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return f"http://{HOST}:{port}"
+
+    def python(self, service, **env):
+        return self.start(service, [sys.executable, "-m", "uvicorn", f"sidecar.{service}:app",
+                                    "--host", HOST, "--port", "{port}", "--no-access-log"], **env)
+
+    def java(self, name, module, **env):
+        jar = ROOT / module / "target" / f"{module}-0.0.1-SNAPSHOT.jar"
+        if not jar.is_file():
+            raise RuntimeError("First run mvn package with JDK 21")
+        java = Path(os.environ["JAVA_HOME"]) / "bin" / "java" if "JAVA_HOME" in os.environ else "java"
+        return self.start(name, [java, "-Xmx384m", "-jar", jar, "--server.port={port}",
+                                 "--server.address=127.0.0.1"], **env)
+
+    def start_guard(self):
+        self.guard = self.python("guard", PG_BACKEND=self.args.backend, PG_MODEL_DIR=os.getenv("PG_MODEL_DIR", ""))
+
+    def start_gateway(self, name="gateway", **extra):
+        env = dict(SHIELDGATE_GUARD_URL=self.guard, SHIELDGATE_GUARD_BACKEND=self.args.backend,
+                   SHIELDGATE_GUARD_TIMEOUT_MS=5000 if self.args.backend == "promptguard" else 1200,
+                   SHIELDGATE_MODEL_URL=self.mock, SHIELDGATE_UPSTREAM_URI=self.mock, SHIELDGATE_MODEL=self.model,
+                   SHIELDGATE_MCP_URL=self.mcp, SHIELDGATE_JWT_SECRET=self.secret,
+                   SHIELDGATE_MCP_SECRET=self.mcp_secret, SHIELDGATE_RPM=100000, SHIELDGATE_TPM=50000000,
+                   SPRING_DATA_REDIS_HOST=HOST, SPRING_DATA_REDIS_PORT=self.args.redis_port,
+                   MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE="health,prometheus")
+        if os.getenv("SPRING_DATA_REDIS_PASSWORD"):
+            env["SPRING_DATA_REDIS_PASSWORD"] = os.environ["SPRING_DATA_REDIS_PASSWORD"]
+        return self.java(name, "shieldgate-gateway", **{**env, **extra})
+
+    def ready(self, name, url):
+        for _ in range(600):
+            if self.children[name].poll() is not None:
+                break
+            try:
+                if self.client.get(url, timeout=1).status_code in (200, 404):
+                    return
+            except httpx.HTTPError:
+                pass
+            time.sleep(0.15)
+        raise RuntimeError(f"{name} failed to start. Check {self.directory / (name + '.log')}")
+
+    def launch(self):
+        if not self.redis.ping():
+            raise RuntimeError("Redis unavailable")
+        self.start_guard()
+        self.mcp = self.python("mcp", SHIELDGATE_MCP_SECRET=self.mcp_secret,
+                               SG_TEST_COUNTER=int(self.args.mode == "verify"))
+        self.mock = self.java("mock", "mock-upstream", MOCK_DELAY_MS=self.args.delay_ms)
+        self.url = self.start_gateway()
+        self.ready("guard", self.guard + "/health")
+        self.ready("mcp", self.mcp + "/health")
+        self.ready("mock", self.mock + "/")
+        self.ready("gateway", self.url + "/actuator/health")
+        print(f"Redis PONG, model={self.model}, guard={self.args.backend}, gateway={self.url}", flush=True)
+
+    def token(self, **claims):
+        now = int(time.time())
+        data = dict(sub="learner", tenant="demo", dept="support", lane="public", role="reader",
+                    iss="https://auth.shieldgate.local", aud="shieldgate-chat", iat=now, exp=now + 900)
+        return jwt.encode({**data, **claims}, self.secret, algorithm="HS256")
+
+    def headers(self, **claims):
+        return {"Authorization": "Bearer " + self.token(**claims)}
+
+    def post(self, text, *, url=None, headers=None, options=None, **claims):
+        return self.client.post((url or self.url) + "/v1/chat/completions",
+                                json=payload(text, **(options or {})),
+                                headers=self.headers(**claims) if headers is None else headers)
+
+    def stop(self, name):
+        child = self.children.pop(name)
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+    def close(self):
+        for name in list(self.children)[::-1]:
+            self.stop(name)
+        self.client.close()
+        self.redis.close()
+
+
+def demo(lab):
+    print("输入文本或 /tools、/ticket SG-1001、/export support 5、/cut、/quit")
+    while True:
+        text = input("> ")
+        if text == "/quit":
+            return
+        with lab.client.stream("POST", lab.url + "/v1/chat/completions",
+                               json=payload(text), headers=lab.headers(role=lab.args.role)) as reply:
+            print("HTTP", reply.status_code, reply.headers.get("x-shieldgate-guard", "-"), flush=True)
+            for frame in events(reply):
+                if frame == "[DONE]" or "error" in frame or "usage" in frame:
+                    print("\n", frame)
+                else:
+                    print(content(frame), end="", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=["verify", "demo", "bench", "evaluate"])
+    parser.add_argument("--redis-port", type=int, default=int(os.getenv("SPRING_DATA_REDIS_PORT", "16379")))
+    parser.add_argument("--delay-ms", type=int, default=12)
+    parser.add_argument("--role", choices=["reader", "manager", "chat"], default="reader")
+    parser.add_argument("--backend", choices=["demo", "promptguard"], default="demo")
+    parser.add_argument("--pairs", type=int, default=30)
+    parser.add_argument("--concurrency", type=int, default=16)
+    parser.add_argument("--ramp-ms", type=int, default=0, help="Spread stream starts over this interval")
+    parser.add_argument("--dataset", type=Path)
+    args = parser.parse_args()
+    lab = Lab(args)
+    try:
+        lab.launch()
+        if args.mode == "demo":
+            demo(lab)
+        elif args.mode == "verify":
+            from scripts.verify import verify
+            verify(lab)
+        else:
+            from scripts.measure import bench, evaluate
+            (bench if args.mode == "bench" else evaluate)(lab)
+    except (KeyboardInterrupt, EOFError):
+        print("Stopping local processes")
+    finally:
+        lab.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,2 @@
+<!-- Optional global settings for a local Maven installation with an obsolete mirror. -->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"/>
