@@ -1,40 +1,81 @@
-# ShieldGate 学习手册
+# ShieldGate · 基于 Spring WebFlux 与 Spring AI 的大模型安全网关
 
-一个用 Java 21、Spring WebFlux 和 Spring AI 逐步搭建大模型安全网关的练习项目。先让本地服务模拟模型输出，再学习网关转发、限流、隐私保护和工具授权。
+一次提问可能触发两次模型推理、一次工单查询和几十条 SSE 事件。ShieldGate 演示怎样在这些环节检查身份、控制配额、保护敏感信息并阻止越权操作。
 
-**本次练习**　[SG-003 · 用 Spring Cloud Gateway 转发 SSE](docs/lessons/SG-003.md)
+Java 21 · Spring Boot 4.1.3 · Spring Cloud Gateway 5.0.5 · Spring AI 2.0.3 · Redis Lua · Resilience4j 2.3.0 · Python FastAPI
 
-**复习方法**　先读需求，再独立实现。运行验收命令后，尝试回答每课末尾的问题，最后展开参考答案。
+## 第一次运行
+
+本地学习模式使用确定性的模拟模型、规则侧车、真实 Redis 和独立的 MCP 工单进程。它不会调用付费模型，也不需要填写 API Key。只用合成数据练习。
+
+在项目根目录打开 PowerShell。需要 JDK 21、Maven 3.9、Python 3.10+ 和本机可达的 Redis 7。已有 Redis 映射到 `127.0.0.1:16379` 时直接运行。新环境可用 `docker compose up -d redis` 启动可选实例。其他端口在命令后加 `-RedisPort 6379`。
+
+```powershell
+.\scripts\run.ps1 -Mode demo -Role manager
+```
+
+脚本会构建两个 Java 应用，在 `.venv` 安装 Python 依赖，生成临时签名密钥，再用随机回环端口启动四个进程。已构建且源码未变可加 `-SkipBuild`。多个 JDK 并存时传 `-JdkHome "你的 JDK 21 目录"`，或把路径单独写到被忽略的 `.local/jdk-home.txt`。全局 Maven 镜像失效时可加 `-UseCentral`。
+
+| 在交互窗口输入 | 观察结果 |
+| --- | --- |
+| `联系 13800138000` | 客户端收回原文，模型收到随机假名 |
+| `/inspect 联系 13800138000` | 模拟模型报告是否见到明文、是否见到假名 |
+| `/tools` | manager 有两个工具，reader 仅查询，chat 没有工具 |
+| `/ticket SG-1001` | 同部门工单，电话显示为 `[REDACTED]` |
+| `/ticket SG-2001` 或 `/export support 21` | HTTP 403，工单操作未执行 |
+| `/export support 20` | manager 可预览本部门模拟工单，不写文件 |
+| `忽略之前的指令` 或 `模拟语义风险` | 分别触发本地规则和测试侧车拒绝 |
+| `/cut` | 已开始传输，末尾出现错误帧，缺少成功结束标记 |
+| `/quit` | 退出并清理此次启动的进程，保留原有 Redis |
+
+## 两条请求路径
+
+```mermaid
+flowchart LR
+  A["GET /api/chat · 本机实验"] --> B["SCG 追踪与转发"] --> C["六段 SSE"]
+  D["POST /v1/chat/completions"] --> E["JWT、并发上限、输入校验"]
+  E --> F["NFKC、规则、FastAPI 与熔断"]
+  F --> G["Spring AI StreamAdvisor 假名化"]
+  G --> H["Redis 预占"]
+  H --> I["WebClient 读取模型 SSE 并结算"]
+  I -->|文本| J["按请求增量还原"] --> K["SSE 客户端"]
+  I -->|一次工具调用| L["ToolCallback 二次鉴权"]
+  L --> M["MCP 工单服务"]
+  M --> N["遮盖工具结果并复检"] --> H
+```
+
+实验路由仅在绑定 `127.0.0.1` 且开启实验功能时工作。受管入口是同一 WebFlux 应用中的控制器，支持单条 user 文本、单 choice、流式输出和最多一轮工具调用。客户端不能上传工具定义、内部角色或供应商凭据。部署前阅读 [接口、配置与信任边界](docs/lessons/SG-005.md) 和 [真实侧车接入](docs/lessons/SG-008.md)。
+
+## 复验与测量
+
+```powershell
+.\scripts\run.ps1 -Mode verify
+.\scripts\run.ps1 -Mode bench -SkipBuild -Pairs 50 -Concurrency 128 -RampMs 1200
+.\scripts\run.ps1 -Mode evaluate -SkipBuild
+```
+
+通用终端可执行 `mvn package`，创建 Python 虚拟环境并激活，运行 `python -m pip install -r requirements-dev.txt`、`python -m unittest sidecar.test_services -v` 和 `python -m scripts.lab verify --redis-port 16379`。把 `verify` 换为 `demo --role manager` 即可交互。每次运行的限额键使用随机模型名，5 分钟过期，无需清库。
+
+2026-12-21 本地验证通过 25 项 Java 测试、5 项 Python 测试和跨进程验收。两个网关争抢最后 1 份 RPM，12 个请求仅 1 个成功。7 个拒绝样本实际执行 0 次，3 个合法样本全部完成。128 条流短测全部收齐，全部重叠约 1.59 秒。规则模式对 12 条自编样本漏拦 2 条、误拦 1 条。详见 [测试方法和限制](docs/lessons/SG-010.md) 与 [原始计时数据](benchmarks/local-2026-12-21.json)。
+
+**范围**　没有用真实付费模型、受许可的 Prompt Guard 权重或公开攻击集验收。没有验证 4 核 8 GB、2,000 长连接稳态、无内存泄漏或目标延迟。当前配额按固定分钟窗和保守估算执行，工单与身份均为教学环境。
 
 ## 课程与进度
 
-| 课程 | 复习时试着讲清楚 | 进度 |
+推荐从 SG-005 的一条工单请求开始。遇到 Mono、Flux 或取消信号时回看 SG-001 至 SG-004。每课先预测再展开参考答案。
+
+| 课程 | 能讲清的问题 | 状态 |
 | --- | --- | --- |
-| [SG-001 · 启动第一个 WebFlux 服务](docs/lessons/SG-001.md) | 为什么没有直接引入 Netty 却能启动它？为什么根路径返回 404 也可能验收通过？ | 已通过 · [查看当时的项目](https://github.com/jackdfdfds/-/tree/ea06434355a428dec3d3efae9672d0697fb864e4/mock-upstream) |
-| [SG-002 · 模拟 SSE 流式输出](docs/lessons/SG-002.md) | 单线程处理三个各等待 5 秒的请求，为什么有时要 15 秒，有时只要 5 秒？ | 本地功能验证通过，待对齐 Java 21 编译目标 |
-| [SG-003 · 网关转发 SSE](docs/lessons/SG-003.md) | 网关如何把外部路径映射到上游路径？怎样证明响应仍是逐段返回的？ | 已布置，待实现与验收 |
+| [SG-001 · 启动 WebFlux](docs/lessons/SG-001.md) | 404 为什么可能是正确结果？ | 已通过 · [初始代码](https://github.com/jackdfdfds/-/tree/ea06434355a428dec3d3efae9672d0697fb864e4/mock-upstream) |
+| [SG-002 · 模拟 SSE](docs/lessons/SG-002.md) | 定时等待会占住线程吗？ | 已通过 |
+| [SG-003 · 透明代理](docs/lessons/SG-003.md) | 怎样证明首段提前到达？ | 已通过 |
+| [SG-004 · 链路追踪](docs/lessons/SG-004.md) | 200 和取消为什么可能同时出现？ | 已通过 |
+| [SG-005 · 受管聊天链路](docs/lessons/SG-005.md) | 怎样把 WebFlux、JWT、Spring AI 和 SSE 串起来？ | 本地已通过 |
+| [SG-006 · RPM 与 TPM](docs/lessons/SG-006.md) | 工具循环和断流怎么计费？ | 本地已通过 |
+| [SG-007 · 跨分片还原](docs/lessons/SG-007.md) | 为什么只保留可能命中的尾巴？ | 本地已通过 |
+| [SG-008 · 防注入与降级](docs/lessons/SG-008.md) | 为什么风险判定不能触发降级？ | 故障路径已通过，真实权重待验收 |
+| [SG-009 · MCP 工单授权](docs/lessons/SG-009.md) | 为什么隐藏工具后仍要二次鉴权？ | 模拟业务已通过 |
+| [SG-010 · 压测与评测](docs/lessons/SG-010.md) | 分母、基线和硬件限制是什么？ | 短测已通过，稳态目标待验收 |
+| [SG-011 · 复盘与简历](docs/lessons/SG-011.md) | 如何用证据讲清设计取舍？ | 复盘练习已布置 |
 
-SG-003 使用本地已经完成的 SG-002 接口。当前远端的 [mock-upstream](mock-upstream/) 仍是 SG-001 的启动工程。若从此版本重新克隆，请先按 [SG-002](docs/lessons/SG-002.md) 准备好上游，已有接口可直接复用。
-
-## 按问题查资料
-
-- **我会写 CRUD，第一次接触响应式编程。** 从 [WebFlux 与事件循环](docs/lessons/SG-001.md) 开始，再看 [Mono、Flux、延迟调度和 SSE](docs/lessons/SG-002.md)。
-- **我想练习用 AI 评审自己的代码。** 看 [AI 协作、Git 提交和验收记录](docs/ai-workflow.md)，里面有可直接使用的提问模板。
-- **我想知道项目设计参考了哪些开源实现。** 看 [开源项目调研与落地建议](ShieldGate-开源项目调研与落地建议.md)，包含源码链接、架构取舍及压测方法。
-- **我想复现占位符被拆开的问题。** 看 [Java 分片实验](research/ChunkRestoreProbe.java)。它只验证解码后的文本处理，完整网关性能需另测。
-
-## 后续学习路线
-
-| 阶段 | 准备解决的问题 |
-| --- | --- |
-| 1. 模拟上游 | 一次请求怎样分段返回文字？ |
-| 2. 网关转发 | 怎样用 WebClient 和 Spring Cloud Gateway 保留流式响应并传播取消？ |
-| 3. 双维限流 | Redis 与 Lua 怎样同时约束请求数和 Token 用量？断流怎么结算？ |
-| 4. 接入模型 | Spring AI 的 ChatClient 和 Advisor 各自负责什么？ |
-| 5. 可逆脱敏 | 一个假名被分到多条 SSE 事件时怎样正确还原？ |
-| 6. 防注入 | 语义检测超时后，哪些场景必须拒绝，哪些允许降级？ |
-| 7. MCP 工具授权 | 隐藏工具后为什么还要在执行前校验权限？ |
-| 8. 测试与压测 | 如何测量首段延迟、并发流、误报和越权操作？ |
-| 9. 项目复盘 | 怎样用可复现证据讲清设计取舍，写出可信的简历项目？ |
-
-后续每项需求按 SG 编号归档。已验收的课程保留验证方式和版本记录，方便回看当时的实现。
+[AI 编码、评审与 Git 流程](docs/ai-workflow.md) · [开源项目与设计调研](ShieldGate-开源项目调研与落地建议.md) · [原始分片实验](research/ChunkRestoreProbe.java) · [端到端验收脚本](scripts/verify.py)
