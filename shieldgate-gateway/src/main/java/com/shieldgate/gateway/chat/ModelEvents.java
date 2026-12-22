@@ -21,6 +21,7 @@ final class ModelEvents {
 
     String accept(String event) {
         if (done || ++eventCount > 8192) throw Failure.upstream();
+        if (event.isBlank()) return "";
         if ("[DONE]".equals(event)) {
             if (finish == null || ("tool_calls".equals(finish) != (tool != null))) throw Failure.upstream();
             if (tool != null && (callId == null || arguments.isEmpty())) throw Failure.upstream();
@@ -47,7 +48,10 @@ final class ModelEvents {
             characters += text.length();
             if (characters > 65536) throw Failure.upstream();
         }
-        if (delta.hasNonNull("tool_calls")) collectTool(delta.path("tool_calls"));
+        if (delta.hasNonNull("tool_calls")) {
+            if (!text.isEmpty()) throw Failure.upstream();
+            collectTool(delta.path("tool_calls"));
+        }
         if (choice.hasNonNull("finish_reason")) {
             finish = choice.path("finish_reason").asString("");
             if (!Set.of("stop", "length", "tool_calls").contains(finish)) throw Failure.upstream();
@@ -65,16 +69,18 @@ final class ModelEvents {
     }
 
     private void collectTool(JsonNode calls) {
-        if (characters != 0 || !calls.isArray() || calls.size() != 1) throw Failure.upstream();
+        if (!calls.isArray() || calls.size() != 1) throw Failure.upstream();
         var call = calls.path(0);
         var function = call.path("function");
         if (!zero(call.path("index")) || !function.isObject()) throw Failure.upstream();
         if (callId == null) {
             callId = call.path("id").asString("");
             tool = function.path("name").asString("");
-            if (!callId.matches("[A-Za-z0-9_-]{1,128}") || !tool.matches("[A-Za-z0-9_]{1,64}")
+            if (!call.path("id").isString() || !function.path("name").isString()
+                    || !callId.matches("[A-Za-z0-9_.:-]{1,128}") || !tool.matches("[A-Za-z0-9_]{1,64}")
                     || !"function".equals(call.path("type").asString(""))) throw Failure.upstream();
-        } else if (call.hasNonNull("id") || function.hasNonNull("name")) {
+        } else if (!continuation(call, "id", callId) || !continuation(call, "type", "function")
+                || !continuation(function, "name", tool)) {
             throw Failure.upstream();
         }
         if (function.hasNonNull("arguments")) {
@@ -82,6 +88,12 @@ final class ModelEvents {
             arguments.append(function.path("arguments").asString());
             if (arguments.length() > 2048) throw Failure.denied();
         }
+    }
+
+    private static boolean continuation(JsonNode node, String key, String expected) {
+        if (!node.hasNonNull(key)) return true;
+        var value = node.path(key);
+        return value.isString() && (value.asString().isEmpty() || expected.equals(value.asString()));
     }
 
     private static boolean zero(JsonNode node) {

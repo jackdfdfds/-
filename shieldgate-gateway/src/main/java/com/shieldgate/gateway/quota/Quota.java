@@ -2,7 +2,6 @@ package com.shieldgate.gateway.quota;
 
 import java.time.Duration;
 import java.util.List;
-import java.util.UUID;
 import java.util.function.Function;
 
 import com.shieldgate.gateway.chat.Failure;
@@ -28,13 +27,17 @@ public final class Quota {
     private final MeterRegistry metrics;
     private final int rpm;
     private final int tpm;
+    private final int concurrent;
 
     public Quota(ReactiveStringRedisTemplate redis, MeterRegistry metrics,
-                 @Value("${shieldgate.rpm:60}") int rpm, @Value("${shieldgate.tpm:120000}") int tpm) {
+                 @Value("${shieldgate.rpm:60}") int rpm, @Value("${shieldgate.tpm:120000}") int tpm,
+                 @Value("${shieldgate.max-tenant-streams:256}") int concurrent) {
+        if (rpm <= 0 || tpm <= 0 || concurrent <= 0) throw new IllegalArgumentException("Invalid quota");
         this.redis = redis;
         this.metrics = metrics;
         this.rpm = rpm;
         this.tpm = tpm;
+        this.concurrent = concurrent;
     }
 
     public static final class Lease {
@@ -49,25 +52,33 @@ public final class Quota {
         }
 
         public void dispatch() { dispatched = true; }
+        // Only explicit pre-inference refusals can undo a dispatch. A lost response is ambiguous.
+        public void rejected() { dispatched = false; }
         public void record(int tokens) { actual = tokens; }
     }
 
-    public <T> Flux<T> limit(String tenant, String model, int estimate, Function<Lease, Flux<T>> invoke) {
+    public <T> Flux<T> limit(String tenant, String model, String receipt, int estimate,
+                             Function<Lease, Flux<T>> invoke) {
         String group = "sg:{" + tenant + ":" + model + "}:";
         return Flux.usingWhen(
-                reserve(group, estimate, true).timeout(Duration.ofSeconds(3))
+                reserve(group, receipt, estimate, true).timeout(Duration.ofSeconds(3))
                         .onErrorMap(e -> !(e instanceof Failure), e -> new Failure(503, "quota_unavailable")),
                 lease -> Flux.defer(() -> invoke.apply(lease)),
                 this::settle, (lease, error) -> settle(lease), this::settle);
     }
 
-    private Mono<Lease> reserve(String group, int estimate, boolean retry) {
+    private Mono<Lease> reserve(String group, String receipt, int estimate, boolean retry) {
         return redis.execute(MINUTE, List.of(group + "clock"), List.of()).single().flatMap(minute -> {
-            var keys = List.of(group + minute, group + minute + ":" + UUID.randomUUID());
+            var keys = List.of(group + minute, group + minute + ":" + receipt,
+                    group + "policy", group + "active");
             var args = List.of(minute.toString(), String.valueOf(rpm), String.valueOf(tpm),
-                    String.valueOf(estimate), "300");
+                    String.valueOf(estimate), "300", Integer.toString(concurrent));
             return redis.execute(RESERVE, keys, args).single().flatMap(code -> {
-                if (code == -3 && retry) return reserve(group, estimate, false);
+                if (code == -3 && retry) return reserve(group, receipt, estimate, false);
+                if (code == -5) {
+                    count("tenant_streams");
+                    return Mono.error(new Failure(429, "tenant_streams_exceeded"));
+                }
                 if (code == -1 || code == -2) {
                     String reason = code == -1 ? "rpm" : "tpm";
                     count(reason);
@@ -84,16 +95,15 @@ public final class Quota {
         Integer actual = lease.actual;
         if (lease.dispatched && actual == null) {
             count("missing_usage");
-            return Mono.empty();
         }
-        int tokens = lease.dispatched ? actual : -1;
+        int tokens = !lease.dispatched ? -1 : actual == null ? -2 : actual;
         if (tokens >= 0) {
             metrics.summary("shieldgate.quota.absolute.error").record(Math.abs(tokens - lease.reserved));
         }
         return redis.execute(SETTLE, lease.keys, List.of(String.valueOf(tokens), String.valueOf(tpm)))
                 .single().timeout(Duration.ofSeconds(2)).retry(1)
                 .doOnNext(code -> count(code == 2 ? "overage" : code == 0 ? "duplicate_or_expired"
-                        : tokens < 0 ? "released" : "settled"))
+                        : code == 3 ? "pending" : tokens < 0 ? "released" : "settled"))
                 .then()
                 .onErrorResume(error -> {
                     // A failed cleanup cannot safely grant credit. Keep the TTL and alert via metrics.

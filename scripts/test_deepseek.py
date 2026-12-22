@@ -56,7 +56,7 @@ class LaunchTest(unittest.TestCase):
             for module in ("mock-upstream", "shieldgate-gateway"):
                 folder = Path(tmp) / module / "target"
                 folder.mkdir(parents=True)
-                (folder / f"{module}-0.0.1-SNAPSHOT.jar").touch()
+                (folder / f"{module}.jar").touch()
             for mode, role, count in (("demo", "reader", 4), ("deepseek", "reader", 3), ("deepseek", "chat", 2)):
                 start.reset_mock()
                 args = SimpleNamespace(mode=mode, role=role, redis_port=16379, backend="demo",

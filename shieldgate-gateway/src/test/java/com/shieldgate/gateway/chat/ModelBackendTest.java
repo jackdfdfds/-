@@ -15,6 +15,13 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class ModelBackendTest {
     @Test
+    void reservationUsesDifferentWeightsForAsciiAndCjk() {
+        assertEquals(2, StreamingModel.estimateText("abcdef"));
+        assertEquals(3, StreamingModel.estimateText("你好abc"));
+        assertEquals(2, StreamingModel.estimateText("😃"));
+    }
+
+    @Test
     void deepSeekUsesAValidatedModelAndNonThinkingStream() {
         var backend = new ModelBackend("deepseek", "", "http://localhost", "", "test-fixture");
         var body = new HashMap<String, Object>();
@@ -47,10 +54,13 @@ class ModelBackendTest {
         try {
             var backend = new ModelBackend("compatible", "", "http://127.0.0.1:" + server.port(),
                     "", "test-fixture");
-            StepVerifier.create(backend.stream("test", new byte[0]))
+            var phase = new AtomicReference<>("reserved");
+            StepVerifier.create(backend.stream("test", new byte[0],
+                            () -> phase.set("writing"), () -> phase.compareAndSet("writing", "rejected")))
                     .expectErrorMatches(e -> e instanceof Failure f && f.status() == 502
                             && "model_insufficient_balance".equals(f.getMessage())).verify(Duration.ofSeconds(5));
             assertEquals("/v1/chat/completions", path.get());
+            assertEquals("rejected", phase.get());
             assertNull(auth.get());
         } finally {
             server.disposeNow();

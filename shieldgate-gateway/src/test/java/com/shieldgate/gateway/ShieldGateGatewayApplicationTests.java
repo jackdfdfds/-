@@ -223,6 +223,7 @@ class ShieldGateGatewayApplicationTests {
                         ShieldGateGatewayApplication.class,
                         "--server.port=0",
                         "--server.address=127.0.0.1",
+                        "--shieldgate.lab-enabled=true",
                         "--shieldgate.upstream.uri=http://127.0.0.1:" + upstreamPort));
     }
 

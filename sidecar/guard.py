@@ -1,10 +1,11 @@
 """Local prompt classifier. Only an explicit 'demo' setting enables fixtures."""
 import os
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import BoundedSemaphore
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request as HttpRequest, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -23,6 +24,8 @@ class DemoGuard:
 
 class PromptGuard:
     backend = "promptguard"
+    MAX_WINDOWS = 32
+    BATCH = 2
 
     def __init__(self, directory: str):
         if not directory or not Path(directory).is_dir():
@@ -45,13 +48,25 @@ class PromptGuard:
         windows = self.tokenizer(text, max_length=512, stride=96, truncation=True,
                                  padding=True, return_overflowing_tokens=True, return_tensors="pt")
         windows.pop("overflow_to_sample_mapping", None)
+        count = len(windows["input_ids"])
+        if not 1 <= count <= self.MAX_WINDOWS:
+            raise HTTPException(413, detail="too many windows")
+        # Never truncate the tail or send all windows to the model at once.
         with self.torch.inference_mode():
-            logits = self.model(**windows).logits
-            return self.torch.softmax(logits, dim=-1)[:, 1].max().item()
+            scores = []
+            for start in range(0, count, self.BATCH):
+                batch = {k: v[start:start + self.BATCH] for k, v in windows.items()}
+                logits = self.model(**batch).logits
+                scores.append(self.torch.softmax(logits, dim=-1)[:, 1].max().item())
+            return max(scores)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    key = os.getenv("SHIELDGATE_GUARD_SECRET", "")
+    if not 32 <= len(key) <= 512 or not key.isascii() or not key.isprintable() or " " in key:
+        raise RuntimeError("Set an independent SHIELDGATE_GUARD_SECRET")
+    app.state.auth = b"Bearer " + key.encode("ascii")
     backend = os.getenv("PG_BACKEND", "promptguard")
     if backend == "promptguard":
         app.state.guard = PromptGuard(os.getenv("PG_MODEL_DIR", ""))
@@ -64,6 +79,14 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.middleware("http")
+async def require_gateway(request: HttpRequest, call_next):
+    values = request.headers.getlist("authorization")
+    if len(values) != 1 or not secrets.compare_digest(values[0].encode("latin-1"), app.state.auth):
+        return Response(status_code=401)
+    return await call_next(request)
 
 
 @app.get("/health")

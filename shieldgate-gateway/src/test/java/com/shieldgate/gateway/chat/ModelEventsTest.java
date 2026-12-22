@@ -103,6 +103,32 @@ class ModelEventsTest {
     }
 
     @Test
+    void preambleAndHeartbeatsAreAllowedButToolIdentityMustRemainStable() {
+        String start = """
+                {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","id":"call:a.1",
+                "function":{"name":"get_ticket","arguments":"{"}}]}}]}""";
+        String finish = """
+                {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"%s",
+                "function":{"name":"%s","arguments":"}"}}]},"finish_reason":"tool_calls"}]}""";
+        for (String[] pair : List.of(new String[]{"", ""}, new String[]{"call:a.1", "get_ticket"})) {
+            var events = new ModelEvents();
+            assertEquals("", events.accept("   "));
+            assertEquals("请稍候", events.accept("""
+                    {"choices":[{"index":0,"delta":{"content":"请稍候"}}]}"""));
+            events.accept(start);
+            assertEquals("", events.accept(finish.formatted(pair[0], pair[1])));
+            events.accept("[DONE]");
+            assertEquals("{}", events.arguments());
+        }
+        for (String wrong : List.of(finish.formatted("foreign", ""), finish.formatted("", "other"),
+                "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"not allowed\"}}]}")) {
+            var parser = new ModelEvents();
+            parser.accept(start);
+            assertThrows(Failure.class, () -> parser.accept(wrong));
+        }
+    }
+
+    @Test
     void fragmentedToolArgumentsNeverAppearAsVisibleText() {
         var parser = new ModelEvents();
         assertEquals("", parser.accept("""

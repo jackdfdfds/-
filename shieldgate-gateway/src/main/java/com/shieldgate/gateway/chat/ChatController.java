@@ -2,13 +2,12 @@ package com.shieldgate.gateway.chat;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-import com.shieldgate.gateway.filter.RequestTracingGlobalFilter;
 import com.shieldgate.gateway.privacy.PrivacyAdvisor;
 import com.shieldgate.gateway.privacy.Pseudonyms;
 import com.shieldgate.gateway.security.PromptGuard;
@@ -17,6 +16,9 @@ import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.buffer.DataBufferLimitException;
@@ -51,85 +53,118 @@ public final class ChatController {
     }
 
     @PostMapping(value = "/v1/chat/completions", consumes = MediaType.APPLICATION_JSON_VALUE,
-            produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+            produces = {MediaType.TEXT_EVENT_STREAM_VALUE, MediaType.APPLICATION_JSON_VALUE})
     public Mono<Void> chat(@RequestBody(required = false) Mono<byte[]> body, ServerWebExchange exchange) {
         var response = exchange.getResponse();
         var headers = response.getHeaders();
-        var id = UUID.randomUUID().toString();
-        headers.set(RequestTracingGlobalFilter.REQUEST_ID_HEADER, id);
+        var audit = ManagedAudit.get(exchange);
+        var id = audit.id;
         headers.setCacheControl(CacheControl.noStore());
         headers.set("X-Accel-Buffering", "no");
-        headers.setContentType(MediaType.TEXT_EVENT_STREAM);
+        var streaming = new AtomicBoolean();
         var started = new AtomicBoolean();
-        var cancelled = new AtomicBoolean();
         long start = System.nanoTime();
         Flux<String> events = Flux.defer(() -> {
             var caller = tokens.verify(exchange.getRequest().getHeaders());
+            audit.caller = caller;
             if (!slots.tryAcquire()) return Flux.error(new Failure(429, "streams_exceeded"));
             return body.switchIfEmpty(Mono.error(invalid()))
                     .publishOn(Schedulers.parallel())
                     .map(ChatController::parse)
-                    .flatMapMany(input -> guard.check(input.text(), caller.internalRead()).flatMapMany(mode -> {
-                        headers.set("X-ShieldGate-Guard", mode == PromptGuard.Mode.FULL ? "full" : "degraded");
-                        var chat = new Conversation(id, caller, input.limit());
-                        return ai.prompt(new Prompt(input.text())).stream().chatResponse()
-                                .doOnNext(part -> {
-                                    if (started.compareAndSet(false, true)) {
-                                        metrics.timer("shieldgate.first.text")
-                                                .record(Duration.ofNanos(System.nanoTime() - start));
-                                    }
-                                })
-                                .map(part -> frame(id, Map.of("content", part.getResult().getOutput().getText()), null))
-                                .concatWith(Flux.defer(() -> end(chat)))
-                                .contextWrite(ctx -> ctx.put(Conversation.class, chat)
-                                        .put(Pseudonyms.class, new Pseudonyms()));
-                    }))
+                    .flatMapMany(input -> {
+                        var type = input.streaming() ? MediaType.TEXT_EVENT_STREAM : MediaType.APPLICATION_JSON;
+                        var accept = exchange.getRequest().getHeaders().getAccept();
+                        if (!accept.isEmpty() && accept.stream().noneMatch(a -> a.isCompatibleWith(type) && a.getQualityValue() > 0)) {
+                            return Flux.error(new Failure(406, "not_acceptable"));
+                        }
+                        return guard.check(input.inspection(), caller.internalRead()).flatMapMany(mode -> {
+                            audit.guard = mode == PromptGuard.Mode.FULL ? "full" : "degraded";
+                            headers.set("X-ShieldGate-Guard", audit.guard);
+                            headers.setContentType(type);
+                            streaming.set(input.streaming());
+                            var chat = new Conversation(id, caller, input.limit());
+                            audit.conversation = chat;
+                            var text = ai.prompt(input.prompt()).stream().chatResponse()
+                                    .map(part -> part.getResult().getOutput().getText())
+                                    .doOnNext(part -> {
+                                        if (started.compareAndSet(false, true)) {
+                                            metrics.timer("shieldgate.first.text")
+                                                    .record(Duration.ofNanos(System.nanoTime() - start));
+                                        }
+                                    })
+                                    .contextWrite(ctx -> ctx.put(Conversation.class, chat)
+                                            .put(Pseudonyms.class, new Pseudonyms()));
+                            if (!input.streaming()) {
+                                return text.collect(StringBuilder::new, StringBuilder::append)
+                                        .map(all -> completion(chat, all.toString())).flux();
+                            }
+                            return text.map(part -> frame(id, Map.of("content", part), null))
+                                    .concatWith(Flux.defer(() -> end(chat)));
+                        });
+                    })
                     .takeUntilOther(Mono.delay(Duration.ofSeconds(120))
                             .flatMap(t -> Mono.error(new Failure(504, "stream_deadline"))))
                     .doFinally(signal -> slots.release());
         });
         var frames = events.doOnCancel(() -> {
             // The HTTP writer itself can complete normally after cancelling the body publisher.
-            cancelled.set(true);
+            audit.cancelled = true;
             metrics.counter("shieldgate.cancelled").increment();
         }).onErrorResume(error -> {
             Failure failure = safeFailure(error);
-            if (!started.get() && !response.isCommitted()) {
+            if ("prompt_rejected".equals(failure.getMessage())) audit.guard = "rejected";
+            if ("guard_unavailable".equals(failure.getMessage())) audit.guard = "unavailable";
+            if (!response.isCommitted() && (!streaming.get() || !started.get())) {
+                streaming.set(false);
+                headers.setContentType(MediaType.APPLICATION_JSON);
                 response.setStatusCode(HttpStatusCode.valueOf(failure.status()));
                 if (failure.status() == 401) headers.set("WWW-Authenticate", "Bearer");
             }
             metrics.counter("shieldgate.rejected", "code", failure.getMessage()).increment();
             log.info("managed.error requestId={} code={} type={}", id, failure.getMessage(),
                     error.getClass().getSimpleName());
-            return Flux.just(Json.encode(Map.of("error", Map.of("code", failure.getMessage()))));
+            var code = failure.getMessage();
+            if (streaming.get()) return Flux.just(Json.encode(Map.of("error", Map.of("code", code))));
+            String type = switch (failure.status()) {
+                case 401 -> "authentication_error";
+                case 403 -> "permission_error";
+                case 429 -> "rate_limit_error";
+                default -> failure.status() >= 500 ? "server_error" : "invalid_request_error";
+            };
+            return Flux.just(Json.encode(Map.of("error", Map.of("code", code, "type", type, "message", code))));
         });
         return response.writeAndFlushWith(frames.map(data -> Mono.fromSupplier(() -> response.bufferFactory()
-                        .wrap(("data: " + data + "\n\n").getBytes(StandardCharsets.UTF_8)))))
-                .doFinally(signal -> log.info("managed.end requestId={} status={} signal={} durationMs={}",
-                        id, response.getStatusCode() == null ? 200 : response.getStatusCode().value(),
-                        cancelled.get() ? "cancel" : signal,
-                        (System.nanoTime() - start) / 1_000_000));
+                        .wrap((streaming.get() ? "data: " + data + "\n\n" : data).getBytes(StandardCharsets.UTF_8)))));
     }
 
-    private record Input(String text, int limit) {}
+    private record Input(Prompt prompt, String inspection, int limit, boolean streaming) {}
 
     private static Input parse(byte[] bytes) {
         try {
             var request = Json.MAPPER.readTree(bytes);
             var messages = request.path("messages");
             if (!Json.only(request, "model", "messages", "stream", "max_tokens")
-                    || !request.path("stream").isBoolean() || !request.path("stream").asBoolean()
+                    || (request.has("stream") && !request.path("stream").isBoolean())
                     || (request.has("model") && !"shieldgate".equals(request.path("model").asString("")))
-                    || !messages.isArray() || messages.size() != 1) throw invalid();
-            var user = messages.path(0);
-            if (!Json.only(user, "role", "content") || !"user".equals(user.path("role").asString(""))
-                    || !user.path("content").isString()) throw invalid();
-            String text = user.path("content").asString();
+                    || !messages.isArray() || messages.isEmpty() || messages.size() > 9 || messages.size() % 2 == 0)
+                throw invalid();
+            List<Message> history = new ArrayList<>();
+            var inspection = new StringBuilder();
+            for (var item : messages) {
+                boolean user = history.size() % 2 == 0;
+                if (!Json.only(item, "role", "content") || !item.path("content").isString()
+                        || !(user ? "user" : "assistant").equals(item.path("role").asString(""))) throw invalid();
+                String text = item.path("content").asString();
+                if (text.isBlank()) throw invalid();
+                if (!history.isEmpty()) inspection.append('\n');
+                inspection.append(text);
+                if (inspection.length() > 8192) throw new Failure(413, "prompt_too_long");
+                history.add(user ? new UserMessage(text) : new AssistantMessage(text));
+            }
             int limit = request.has("max_tokens") ? request.path("max_tokens").asInt(-1) : 512;
-            if (text.isBlank() || (request.has("max_tokens") && !request.path("max_tokens").isInt())
-                    || limit < 1 || limit > 2048) throw invalid();
-            if (text.length() > 8192) throw new Failure(413, "prompt_too_long");
-            return new Input(text, limit);
+            if ((request.has("max_tokens") && !request.path("max_tokens").isInt()) || limit < 1 || limit > 2048)
+                throw invalid();
+            return new Input(new Prompt(history), inspection.toString(), limit, request.path("stream").asBoolean(false));
         } catch (tools.jackson.core.JacksonException e) {
             throw invalid();
         }
@@ -152,6 +187,18 @@ public final class ChatController {
         choice.put("finish_reason", finish);
         return Json.encode(Map.of("id", id, "object", "chat.completion.chunk", "model", "shieldgate",
                 "choices", List.of(choice)));
+    }
+
+    private static String completion(Conversation chat, String text) {
+        var result = new java.util.LinkedHashMap<String, Object>();
+        result.put("id", chat.id);
+        result.put("object", "chat.completion");
+        result.put("created", java.time.Instant.now().getEpochSecond());
+        result.put("model", "shieldgate");
+        result.put("choices", List.of(Map.of("index", 0, "finish_reason", chat.finish,
+                "message", Map.of("role", "assistant", "content", text))));
+        if (!chat.usage().isEmpty()) result.put("usage", chat.usage());
+        return Json.encode(result);
     }
 
     private static Flux<String> end(Conversation chat) {

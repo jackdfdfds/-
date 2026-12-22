@@ -1,5 +1,8 @@
 """Stateless JSON-response subset of MCP Streamable HTTP for synthetic work orders."""
+import heapq
 import os
+import time
+from threading import Lock
 from contextlib import asynccontextmanager
 
 import jwt
@@ -31,10 +34,35 @@ async def lifespan(app: FastAPI):
     if len(app.state.key.encode()) < 32:
         raise RuntimeError("Set a dedicated SHIELDGATE_MCP_SECRET (at least 32 bytes)")
     app.state.executed = 0
+    app.state.replay = ReplayCache()
     yield
 
 
 app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+class ReplayCache:
+    """Single-process demo. Multiple workers must share an atomic external store."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.active = set()
+        self.expiry = []
+
+    def consume(self, claims):
+        key = claims["jti"]
+        with self.lock:
+            now = time.time()
+            while self.expiry and self.expiry[0][0] <= now:
+                self.active.remove(heapq.heappop(self.expiry)[1])
+            if claims["exp"] <= now:
+                raise HTTPException(401)
+            if key in self.active:
+                raise HTTPException(403)
+            if len(self.active) >= 10000:
+                raise HTTPException(503)
+            self.active.add(key)
+            heapq.heappush(self.expiry, (claims["exp"], key))
 
 
 def authenticate(request: Request) -> dict:
@@ -45,13 +73,16 @@ def authenticate(request: Request) -> dict:
         claims = jwt.decode(auth[7:], app.state.key, algorithms=["HS256"],
                             issuer="https://gateway.shieldgate.local", audience="shieldgate-mcp",
                             options={"require": ["exp", "sub", "iat", "jti", "scope", "tenant", "dept", "role"]})
-    except jwt.InvalidTokenError:
+    except (jwt.InvalidTokenError, TypeError, ValueError, OverflowError):
         raise HTTPException(401) from None
+    if (type(claims["iat"]) is not int or type(claims["exp"]) is not int
+            or claims["iat"] > time.time() or not 0 < claims["exp"] - claims["iat"] <= 30
+            or not isinstance(claims["jti"], str) or not 1 <= len(claims["jti"]) <= 128):
+        raise HTTPException(401)
     if (claims["tenant"] != "demo" or claims["dept"] not in ("support", "finance")
             or claims["role"] not in ("reader", "manager")
-            or claims["scope"] not in TOOLS
-            or (claims["scope"] == "export_tickets" and claims["role"] != "manager")
-            or claims["exp"] - claims["iat"] > 30):
+            or not isinstance(claims["scope"], str) or claims["scope"] not in TOOLS
+            or (claims["scope"] == "export_tickets" and claims["role"] != "manager")):
         raise HTTPException(403)
     return claims
 
@@ -110,6 +141,7 @@ async def rpc(request: Request):
     elif method == "tools/list":
         result = {"tools": [TOOLS[claims["scope"]]]}
     elif method == "tools/call":
+        app.state.replay.consume(claims)
         text = execute(claims, body.get("params", {}))
         result = {"content": [{"type": "text", "text": text}], "isError": False}
     else:

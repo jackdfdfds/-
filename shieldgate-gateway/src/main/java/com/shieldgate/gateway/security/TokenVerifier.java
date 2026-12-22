@@ -18,9 +18,11 @@ public final class TokenVerifier {
     private final NimbusJwtDecoder decoder;
 
     public TokenVerifier(@Value("${shieldgate.jwt-secret:}") String secret,
-                         @Value("${shieldgate.mcp-secret:}") String toolSecret) {
+                         @Value("${shieldgate.mcp-secret:}") String toolSecret,
+                         @Value("${shieldgate.guard-secret:}") String guardSecret) {
         byte[] key = secret.getBytes(StandardCharsets.UTF_8);
-        if (!secret.isEmpty() && (key.length < 32 || secret.equals(toolSecret))) {
+        if ((!secret.isEmpty() && (key.length < 32 || secret.equals(toolSecret)))
+                || (!guardSecret.isEmpty() && (guardSecret.equals(secret) || guardSecret.equals(toolSecret)))) {
             throw new IllegalArgumentException("Use distinct signing keys of at least 32 bytes");
         }
         decoder = secret.isEmpty() ? null : NimbusJwtDecoder
@@ -40,7 +42,7 @@ public final class TokenVerifier {
             Jwt jwt = decoder.decode(auth.getFirst().substring(7));
             Instant now = Instant.now();
             if (!"https://auth.shieldgate.local".equals(jwt.getClaimAsString("iss"))
-                    || !jwt.getAudience().contains("shieldgate-chat")
+                    || jwt.getAudience() == null || !jwt.getAudience().contains("shieldgate-chat")
                     || jwt.getExpiresAt() == null || !jwt.getExpiresAt().isAfter(now)
                     || (jwt.getNotBefore() != null && jwt.getNotBefore().isAfter(now))) {
                 throw invalid();

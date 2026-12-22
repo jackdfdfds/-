@@ -19,20 +19,25 @@ import com.shieldgate.gateway.chat.Json;
 import com.shieldgate.gateway.security.Caller;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.ai.chat.model.ToolContext;
-import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.definition.ToolDefinition;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 import tools.jackson.databind.JsonNode;
 
 /** Stateless Streamable HTTP transport. The contract is pinned to two local tools. */
 @Service
 public final class McpTools {
     private static final String VERSION = "2025-11-25";
+    private static final Map<String, Map<String, Object>> DEFINITIONS = Map.of(
+            ToolPolicy.READ.name(), describe(ToolPolicy.READ), ToolPolicy.EXPORT.name(), describe(ToolPolicy.EXPORT));
+
+    private static Map<String, Object> describe(ToolDefinition tool) {
+        return Map.of("type", "function", "function", Map.of("name", tool.name(),
+                "description", tool.description(), "parameters", Json.MAPPER.readTree(tool.inputSchema())));
+    }
     private final byte[] key;
     private final WebClient client;
     private final MeterRegistry metrics;
@@ -40,6 +45,7 @@ public final class McpTools {
     public McpTools(@Value("${shieldgate.mcp-url:http://127.0.0.1:18083}") String url,
                     @Value("${shieldgate.mcp-secret:}") String secret, MeterRegistry metrics) {
         this.key = secret.getBytes(StandardCharsets.UTF_8);
+        if (key.length > 0 && key.length < 32) throw new IllegalArgumentException("Invalid MCP signing key");
         this.client = WebClient.builder().baseUrl(url)
                 .codecs(config -> config.defaultCodecs().maxInMemorySize(16384)).build();
         this.metrics = metrics;
@@ -47,76 +53,72 @@ public final class McpTools {
 
     public List<Map<String, Object>> definitions(Caller caller) {
         if (key.length < 32) return List.of();
-        return ToolPolicy.visible(caller).stream().map(tool -> Map.<String, Object>of(
-                "type", "function", "function", Map.of("name", tool.name(),
-                        "description", tool.description(), "parameters", Json.MAPPER.readTree(tool.inputSchema()))))
-                .toList();
+        return ToolPolicy.visible(caller).stream().map(tool -> DEFINITIONS.get(tool.name())).toList();
     }
 
-    public Mono<String> run(Caller caller, String name, String arguments) {
-        return Mono.fromCallable(() -> {
-            if (key.length < 32) throw Failure.denied();
+    public Mono<String> prepare(Caller caller, String name, String arguments) {
+        try {
+            if (key.length == 0) throw Failure.denied();
             var definition = ToolPolicy.visible(caller).stream().filter(t -> t.name().equals(name))
                     .findFirst().orElseThrow(Failure::denied);
-            var tool = new AuthorizedTool(new RemoteCallback(definition));
-            return tool.call(arguments, new ToolContext(Map.of("caller", caller)));
-        }).subscribeOn(Schedulers.boundedElastic())
-                .onErrorMap(e -> !(e instanceof Failure), e -> new Failure(502, "tool_unavailable"))
-                .doOnError(e -> count("denied_or_failed"))
-                .doOnSuccess(r -> count("success"));
+            var tool = new AuthorizedTool(definition, (input, context) -> invoke(caller, definition, input));
+            return tool.prepare(arguments, new ToolContext(Map.of("caller", caller)))
+                    .onErrorMap(e -> !(e instanceof Failure), e -> unavailable())
+                    .doOnError(e -> count(e instanceof Failure f && f.status() == 403 ? "denied" : "failed"))
+                    .doOnSuccess(r -> count("success"));
+        } catch (Failure denied) {
+            count("denied");
+            throw denied;
+        }
     }
+
+    private static Failure unavailable() { return new Failure(502, "tool_unavailable"); }
 
     private void count(String result) {
         metrics.counter("shieldgate.tool", "result", result).increment();
     }
 
-    private final class RemoteCallback implements ToolCallback {
-        private final ToolDefinition definition;
-
-        RemoteCallback(ToolDefinition definition) { this.definition = definition; }
-
-        @Override public ToolDefinition getToolDefinition() { return definition; }
-        @Override public String call(String input) { throw Failure.denied(); }
-
-        @Override
-        public String call(String input, ToolContext context) {
-            Caller caller = (Caller) context.getContext().get("caller");
-            String token = credential(caller, definition.name());
-            JsonNode hello = rpc(token, 1, "initialize", Map.of(
-                    "protocolVersion", VERSION, "capabilities", Map.of(),
-                    "clientInfo", Map.of("name", "shieldgate", "version", "1")));
-            if (!VERSION.equals(hello.path("protocolVersion").asString(""))
-                    || !hello.path("capabilities").has("tools")) throw Failure.denied();
-            request(token, Map.of("jsonrpc", "2.0", "method", "notifications/initialized"))
-                    .toBodilessEntity().block(Duration.ofSeconds(2));
-            JsonNode result = rpc(token, 2, "tools/call",
-                    Map.of("name", definition.name(), "arguments", Json.MAPPER.readTree(input)));
-            var content = result.path("content");
-            if (result.path("isError").asBoolean(false) || !content.isArray() || content.size() != 1
-                    || !"text".equals(content.path(0).path("type").asString(""))
-                    || !content.path(0).path("text").isString()) {
-                throw Failure.denied();
-            }
-            return content.path(0).path("text").asString();
-        }
+    private Mono<String> invoke(Caller caller, ToolDefinition definition, String input) {
+        String token = credential(caller, definition.name());
+        return rpc(token, 1, "initialize", Map.of(
+                "protocolVersion", VERSION, "capabilities", Map.of(),
+                "clientInfo", Map.of("name", "shieldgate", "version", "1")))
+                .flatMap(hello -> {
+                    if (!VERSION.equals(hello.path("protocolVersion").asString(""))
+                            || !hello.path("capabilities").path("tools").isObject()) return Mono.error(unavailable());
+                    return request(token, Map.of("jsonrpc", "2.0", "method", "notifications/initialized"))
+                            .toBodilessEntity().timeout(Duration.ofSeconds(2))
+                            .flatMap(ack -> ack.getStatusCode().value() == 202
+                                    ? rpc(token, 2, "tools/call", Map.of("name", definition.name(),
+                                            "arguments", Json.MAPPER.readTree(input)))
+                                    : Mono.error(unavailable()));
+                }).map(result -> {
+                    var content = result.path("content");
+                    if (result.path("isError").asBoolean(false) || !content.isArray() || content.size() != 1
+                            || !"text".equals(content.path(0).path("type").asString(""))
+                            || !content.path(0).path("text").isString()) throw unavailable();
+                    return content.path(0).path("text").asString();
+                });
     }
 
-    private JsonNode rpc(String token, int id, String method, Object params) {
-        var response = request(token, Map.of("jsonrpc", "2.0", "id", id, "method", method, "params", params))
-                .bodyToMono(JsonNode.class).block(Duration.ofSeconds(2));
-        if (response == null || !"2.0".equals(response.path("jsonrpc").asString(""))
-                || response.path("id").asInt(-1) != id || response.has("error")
-                || !response.path("result").isObject()) {
-            throw Failure.denied();
-        }
-        return response.path("result");
+    private Mono<JsonNode> rpc(String token, int id, String method, Object params) {
+        return request(token, Map.of("jsonrpc", "2.0", "id", id, "method", method, "params", params))
+                .bodyToMono(byte[].class).timeout(Duration.ofSeconds(2))
+                .map(bytes -> Json.MAPPER.readTree(bytes))
+                .filter(response -> "2.0".equals(response.path("jsonrpc").asString(""))
+                        && response.path("id").isInt() && response.path("id").asInt() == id
+                        && !response.has("error") && response.path("result").isObject())
+                .map(response -> response.path("result"))
+                .switchIfEmpty(Mono.error(unavailable()));
     }
 
     private WebClient.ResponseSpec request(String token, Object body) {
         return client.post().uri("/mcp").headers(h -> h.setBearerAuth(token))
                 .header("MCP-Protocol-Version", VERSION)
                 .accept(MediaType.APPLICATION_JSON, MediaType.TEXT_EVENT_STREAM)
-                .bodyValue(body).retrieve();
+                .bodyValue(body).retrieve()
+                .onStatus(s -> s.value() == 401 || s.value() == 403, r -> Mono.just(Failure.denied()))
+                .onStatus(s -> !s.is2xxSuccessful(), r -> Mono.just(unavailable()));
     }
 
     private String credential(Caller caller, String tool) {

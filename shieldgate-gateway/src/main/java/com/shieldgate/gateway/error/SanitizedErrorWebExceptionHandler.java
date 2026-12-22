@@ -53,7 +53,8 @@ public class SanitizedErrorWebExceptionHandler extends DefaultErrorWebExceptionH
         String errorType = throwable != null ? throwable.getClass().getName() : "unknown";
         Throwable rootCause = findRootCause(throwable);
         String rootCauseType = rootCause != null ? rootCause.getClass().getName() : "unknown";
-        String detail = sanitizeMessage(throwable != null ? throwable.getMessage() : null);
+        String detail = request.path().startsWith("/v1/chat/") ? "managed"
+                : sanitizeMessage(throwable != null ? throwable.getMessage() : null);
 
         // Intentionally avoid logging raw ServerRequest URI and Reactor OnAssemblyException checkpoints
         // because both can embed client query strings and matrix parameters.

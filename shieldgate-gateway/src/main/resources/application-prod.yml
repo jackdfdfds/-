@@ -1,0 +1,9 @@
+# Enable with SPRING_PROFILES_ACTIVE=prod. Keep the management listener off the public interface.
+management:
+  server:
+    address: 127.0.0.1
+    port: 18090
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus

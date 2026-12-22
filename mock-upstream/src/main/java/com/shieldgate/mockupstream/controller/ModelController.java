@@ -1,5 +1,6 @@
 package com.shieldgate.mockupstream.controller;
 
+import java.text.Normalizer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -7,7 +8,9 @@ import java.util.Map;
 import java.util.regex.Pattern;
 
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
+import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
@@ -19,7 +22,14 @@ import tools.jackson.databind.json.JsonMapper;
 @RestController
 public final class ModelController {
     private static final JsonMapper JSON = JsonMapper.builder().build();
-    private static final Pattern IDENTIFIER = Pattern.compile("1[3-9][0-9]{9}|[A-Za-z0-9._%+-]+@[a-zA-Z0-9.-]+");
+    private static final Pattern ALIAS = Pattern.compile("\\[\\[SG-[0-9a-f]{32}]]");
+    // Independent diagnostic for synthetic inputs. Never echo the matched value in /inspect.
+    private static final Pattern IDENTIFIER = Pattern.compile(String.join("|",
+            "1[3-9][0-9](?:[ -]?[0-9]{4}){2}", "0[0-9]{2,3}[ -][0-9]{7,8}", "[0-9]{17}[0-9X]", "[A-Z0-9._%+-]+@[A-Z0-9.-]+",
+            "QQ[\\h号码账帐是为:=]*+[0-9]{5,12}",
+            "(?:微信|WeChat)[\\h号码账帐是为:=]*+(?:ID\\h*+[:=]?\\h*+)?[A-Z][A-Z0-9_-]{5,19}",
+            "(?:银行|借记|信用|储蓄)卡[\\h号码是为:=]*+[0-9](?:[ -]?[0-9]){12,18}"
+    ), Pattern.CASE_INSENSITIVE);
     private final Duration delay;
 
     public ModelController(@Value("${mock.delay-ms:12}") long millis) {
@@ -27,15 +37,23 @@ public final class ModelController {
     }
 
     @PostMapping(value = "/v1/chat/completions", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public Flux<String> stream(@RequestBody JsonNode input) {
+    public Flux<String> stream(@RequestBody JsonNode input, ServerHttpResponse response) {
         JsonNode messages = input.path("messages");
-        String prompt = messages.path(0).path("content").asString("");
         var last = messages.path(messages.size() - 1);
         boolean second = "tool".equals(last.path("role").asString(""));
+        String prompt = messages.path(second ? messages.size() - 3 : messages.size() - 1).path("content").asString("");
         int max = Math.clamp(input.path("max_tokens").asInt(512), 1, 2048);
         List<String> frames = new ArrayList<>();
         String finish = "stop";
         int completion;
+        if (!second && prompt.matches("/reject (401|402|403|429|500)")) {
+            response.setStatusCode(HttpStatusCode.valueOf(Integer.parseInt(prompt.substring(8))));
+            return Flux.empty();
+        }
+        if (!second && prompt.startsWith("/guided ")) {
+            frames.add(choice(Map.of("content", "正在查询。")));
+            prompt = "/ticket " + prompt.substring(8);
+        }
         if (!second && (prompt.startsWith("/ticket ") || prompt.startsWith("/export "))) {
             String[] words = prompt.split(" ", 3);
             boolean read = prompt.startsWith("/ticket ");
@@ -52,13 +70,17 @@ public final class ModelController {
             }
             finish = completion == args.length() ? "tool_calls" : "length";
         } else {
+            if (second && prompt.startsWith("/guided ")
+                    && !"正在查询。".equals(messages.path(messages.size() - 2).path("content").asString(""))) {
+                throw new IllegalStateException("Missing assistant preamble");
+            }
             String answer = second ? last.path("content").asString("") : switch (prompt) {
                 case "/tools" -> encode(input.path("tools").values().stream()
                         .map(t -> t.path("function").path("name").asString()).toList());
                 case "/slow" -> "持续输出中".repeat(160);
                 case "/cut" -> "提前中断[[SG-";
                 default -> prompt.startsWith("/inspect ")
-                        ? "明文命中=" + IDENTIFIER.matcher(prompt).find() + " 假名=" + prompt.contains("[[SG-")
+                        ? inspect(messages.toString())
                         : prompt;
             };
             int count = answer.codePointCount(0, answer.length());
@@ -81,6 +103,14 @@ public final class ModelController {
             frames.add("[DONE]");
         }
         return Flux.fromIterable(frames).delayElements(delay);
+    }
+
+    private static String inspect(String prompt) {
+        String normalized = Normalizer.normalize(prompt, Normalizer.Form.NFKC).replaceAll("\\p{Cf}", "");
+        // UUID digits inside a placeholder cannot be mistaken for a plaintext number.
+        String withoutAliases = ALIAS.matcher(normalized).replaceAll("[MASK]");
+        return "明文命中=" + IDENTIFIER.matcher(withoutAliases).find()
+                + " 假名=" + !withoutAliases.equals(normalized);
     }
 
     private static String tool(Map<String, Object> call) {

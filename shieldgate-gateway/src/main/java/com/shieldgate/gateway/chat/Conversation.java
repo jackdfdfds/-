@@ -12,7 +12,10 @@ final class Conversation {
     private int input;
     private int output;
     private boolean complete = true;
+    private int rounds;
     String finish = "stop";
+    String tool = "none";
+    String toolResult = "none";
 
     Conversation(String id, Caller caller, int maxTokens) {
         this.id = id;
@@ -21,12 +24,18 @@ final class Conversation {
     }
 
     void addUsage(ModelEvents.Usage usage) {
+        rounds++;
         if (usage == null) {
             complete = false;
         } else {
             input += usage.prompt();
             output += usage.completion();
         }
+    }
+
+    String auditedTokens() {
+        if (!complete || rounds == 0 || ("success".equals(toolResult) && rounds < 2)) return "unknown";
+        return Integer.toString(input + output);
     }
 
     Map<String, Integer> usage() {

@@ -17,3 +17,4 @@ __pycache__/
 *.pyc
 models/
 benchmarks/runs/
+/pelican-ride.html

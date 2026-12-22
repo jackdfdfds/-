@@ -7,6 +7,8 @@ import org.springframework.ai.chat.client.ChatClientResponse;
 import org.springframework.ai.chat.client.advisor.api.StreamAdvisor;
 import org.springframework.ai.chat.client.advisor.api.StreamAdvisorChain;
 import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
 import org.springframework.ai.chat.prompt.Prompt;
@@ -19,15 +21,28 @@ public final class PrivacyAdvisor implements StreamAdvisor {
     public Flux<ChatClientResponse> adviseStream(ChatClientRequest request, StreamAdvisorChain chain) {
         return Flux.deferContextual(context -> {
             var dictionary = context.<Pseudonyms>get(Pseudonyms.class);
-            String masked = dictionary.mask(request.prompt().getUserMessage().getText());
+            List<Message> masked = request.prompt().getInstructions().stream().<Message>map(message -> {
+                String value = dictionary.mask(message.getText());
+                if (message instanceof UserMessage) return new UserMessage(value);
+                if (message instanceof AssistantMessage) return new AssistantMessage(value);
+                throw new IllegalArgumentException("Unsupported message role");
+            }).toList();
             var safeRequest = request.mutate().prompt(new Prompt(masked)).build();
             return chain.nextStream(safeRequest)
-                    .map(part -> dictionary.accept(part.chatResponse().getResult().getOutput().getText()))
+                    .map(part -> dictionary.accept(text(part.chatResponse())))
                     // Never flush an incomplete stream on cancellation or error.
                     .concatWith(Flux.defer(() -> Flux.just(dictionary.finish())))
                     .filter(text -> !text.isEmpty())
                     .map(text -> new ChatClientResponse(chunk(text), request.context()));
         });
+    }
+
+    static String text(ChatResponse response) {
+        if (response == null || response.getResults() == null || response.getResults().isEmpty()) return "";
+        Generation generation = response.getResult();
+        if (generation == null || generation.getOutput() == null) return "";
+        String text = generation.getOutput().getText();
+        return text == null ? "" : text;
     }
 
     public static ChatResponse chunk(String text) {

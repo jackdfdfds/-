@@ -68,13 +68,17 @@ final class ModelBackend {
         }
     }
 
-    Flux<String> stream(String requestId, byte[] wire) {
+    Flux<String> stream(String requestId, byte[] wire, Runnable writing, Runnable rejected) {
         return client.post().uri(path)
+                // Called by the connector after it acquires a connection, before writing the request.
+                .httpRequest(request -> writing.run())
                 .header("X-Request-Id", requestId)
                 .accept(MediaType.TEXT_EVENT_STREAM).contentType(MediaType.APPLICATION_JSON)
                 .bodyValue(wire).exchangeToFlux(reply -> {
                     if (!reply.statusCode().is2xxSuccessful()) {
-                        return Flux.error(providerError(reply.statusCode().value()));
+                        int status = reply.statusCode().value();
+                        if (status == 401 || status == 402 || status == 403 || status == 429) rejected.run();
+                        return Flux.error(providerError(status));
                     }
                     if (reply.headers().contentType().filter(MediaType.TEXT_EVENT_STREAM::isCompatibleWith).isEmpty()) {
                         return Flux.error(Failure.upstream());

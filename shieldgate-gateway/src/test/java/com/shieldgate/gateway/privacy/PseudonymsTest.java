@@ -1,5 +1,6 @@
 package com.shieldgate.gateway.privacy;
 
+import java.util.List;
 import java.util.Random;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -24,6 +25,60 @@ class PseudonymsTest {
         assertFalse(masked.contains("１３８"));
         assertEquals(text, lookup.accept(masked));
         assertEquals("全角[REDACTED] 身份证[REDACTED] 邮箱[REDACTED]", Pseudonyms.redact(text));
+    }
+
+    @Test
+    void masksOnlyLabeledContactAndCardValuesAndPreservesTheLabels() {
+        for (var example : List.of(
+                List.of("我的qq是", "7654321"), List.of("QQ 号：", "7654321"),
+                List.of("ＱＱ号码为 ", "７６５４３２１"), List.of("微信号是", "test_user"),
+                List.of("WeChat: ", "wx-test_2"), List.of("银行卡号：", "0000 0000 0000 0001"),
+                List.of("信用卡号=", "0000-0000-0000-0002"))) {
+            String label = example.get(0);
+            String raw = label + example.get(1) + "，请复述";
+            var lookup = new Pseudonyms();
+            String upstream = lookup.mask(raw);
+            assertTrue(upstream.startsWith(label + "[[SG-"), label);
+            assertFalse(upstream.contains(example.get(1)));
+            assertEquals(label + "[REDACTED]，请复述", Pseudonyms.redact(raw));
+            var visible = new StringBuilder();
+            upstream.chars().forEach(c -> visible.append(lookup.accept(String.valueOf((char) c))));
+            assertEquals(raw, visible.append(lookup.finish()).toString());
+        }
+    }
+
+    @Test
+    void contextDoesNotMaskUnrelatedNumbersOrBreakExistingIdentifiers() {
+        var lookup = new Pseudonyms();
+        String ordinary = "订单号 7654321，销售额 7654321 元，SG-1001，版本号 2.0，QQ音乐，微信支付 123456";
+        assertEquals(ordinary, lookup.mask(ordinary));
+        assertEquals(ordinary, Pseudonyms.redact(ordinary));
+        String mixed = "QQ: 7654321，qq号是7654321；订单号 7654321，邮箱 7654321@qq.com";
+        String masked = lookup.mask(mixed);
+        String alias = masked.substring(4, masked.indexOf('，'));
+        assertTrue(alias.startsWith("[[SG-"));
+        assertTrue(masked.contains("qq号是" + alias + "；订单号 7654321"));
+        assertFalse(masked.contains("@qq.com"));
+        assertEquals(mixed, lookup.accept(masked));
+        assertEquals("QQ: [REDACTED]", Pseudonyms.redact("QQ: 7654321@qq.com"));
+    }
+
+    @Test
+    void exactSpansSurviveFormattingAndZeroWidthCharacters() {
+        for (String value : List.of("+86 13800138000", "138-0013-8000", "138 0013 8000", "010-12345678",
+                "１３８　００１３　８０００", "138\u200b00138000", "x\u200D@example.org", "00000\u2060000000000000X")) {
+            var lookup = new Pseudonyms();
+            String raw = "😃［非敏感］" + value + "，好";
+            String masked = lookup.mask(raw);
+            assertTrue(masked.matches("😃［非敏感］\\[\\[SG-[0-9a-f]{32}]]，好"), value);
+            assertEquals(raw, lookup.accept(masked));
+            assertEquals("😃［非敏感］[REDACTED]，好", Pseudonyms.redact(raw));
+        }
+        String key = "sk-" + "fixture".repeat(5);
+        assertEquals("凭证 [REDACTED]", new Pseudonyms().mask("凭证 " + key));
+        assertEquals("凭证 [REDACTED]", Pseudonyms.redact("凭证 " + key));
+        assertEquals("", PrivacyAdvisor.text(null));
+        assertEquals("", PrivacyAdvisor.text(new org.springframework.ai.chat.model.ChatResponse(List.of())));
     }
 
     @Test

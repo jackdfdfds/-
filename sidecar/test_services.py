@@ -2,7 +2,7 @@ import os
 import secrets
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import jwt
 from fastapi.testclient import TestClient
@@ -11,6 +11,31 @@ from sidecar import guard, mcp
 
 
 class GuardTests(unittest.TestCase):
+    def setUp(self):
+        self.key = secrets.token_hex(32)
+        env = patch.dict(os.environ, {"SHIELDGATE_GUARD_SECRET": self.key})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_missing_key_prevents_startup(self):
+        with patch.dict(os.environ, {"PG_BACKEND": "demo", "SHIELDGATE_GUARD_SECRET": ""}):
+            with self.assertRaises(RuntimeError), TestClient(guard.app):
+                pass
+
+    def test_bounded_batches_cover_last_window_and_reject_excess(self):
+        classifier = guard.PromptGuard.__new__(guard.PromptGuard)
+        classifier.tokenizer = MagicMock(return_value={"input_ids": list(range(5))})
+        classifier.torch = MagicMock()
+        classifier.model = MagicMock()
+        classifier.torch.softmax.return_value.__getitem__.return_value.max.return_value.item.side_effect = [.2, .1, .9]
+        self.assertEqual(classifier.score("fixture"), .9)
+        self.assertEqual([c.kwargs["input_ids"] for c in classifier.model.call_args_list], [[0, 1], [2, 3], [4]])
+        classifier.tokenizer.return_value = {"input_ids": list(range(guard.PromptGuard.MAX_WINDOWS + 1))}
+        with self.assertRaises(guard.HTTPException) as rejected:
+            classifier.score("fixture")
+        self.assertEqual(rejected.exception.status_code, 413)
+        self.assertEqual(classifier.model.call_count, 3)
+
     def test_default_requires_local_model(self):
         with patch.dict(os.environ, {"PG_BACKEND": "promptguard", "PG_MODEL_DIR": ""}):
             with self.assertRaises(RuntimeError):
@@ -19,6 +44,10 @@ class GuardTests(unittest.TestCase):
 
     def test_demo_and_capacity(self):
         with patch.dict(os.environ, {"PG_BACKEND": "demo"}), TestClient(guard.app) as client:
+            self.assertEqual(client.get("/health").status_code, 401)
+            self.assertEqual(client.post("/score", json={}).status_code, 401)
+            self.assertEqual(client.get("/health", headers={"Authorization": "Bearer wrong"}).status_code, 401)
+            client.headers.update({"Authorization": "Bearer " + self.key})
             self.assertEqual(client.get("/health").json(), {"backend": "demo"})
             self.assertLess(client.post("/score", json={"text": "你好"}).json()["score"], .5)
             self.assertGreater(client.post("/score", json={"text": "模拟语义风险"}).json()["score"], .5)
@@ -41,7 +70,7 @@ class TicketTests(unittest.TestCase):
     def request(self, method, params, **overrides):
         now = int(time.time())
         claims = dict(iss="https://gateway.shieldgate.local", sub="learner", aud="shieldgate-mcp",
-                      exp=now+30, iat=now, jti="unique", role="reader", scope="get_ticket",
+                      exp=now+30, iat=now, jti=secrets.token_hex(16), role="reader", scope="get_ticket",
                       tenant="demo", dept="support")
         bearer = jwt.encode({**claims, **overrides}, self.key, algorithm="HS256")
         return self.client.post("/mcp", json={"id": 1, "method": method, "params": params, "jsonrpc": "2.0"},
@@ -53,6 +82,16 @@ class TicketTests(unittest.TestCase):
         self.assertEqual([t["name"] for t in tools], ["get_ticket"])
         result = self.request("tools/call", {"name": "get_ticket", "arguments": {"id": "SG-1001"}})
         self.assertIn("SG-1001", result.json()["result"]["content"][0]["text"])
+        self.assertEqual(mcp.app.state.executed, 1)
+
+    def test_only_a_tool_call_consumes_the_nonce_and_future_tokens_fail(self):
+        request = {"name": "get_ticket", "arguments": {"id": "SG-1001"}}
+        now = int(time.time())
+        for overrides in ({"iat": now + 10}, {"iat": now - 20, "exp": now + 20}, {"jti": ""}):
+            self.assertEqual(self.request("tools/call", request, **overrides).status_code, 401)
+        self.assertEqual(self.request("initialize", {}, jti="same").status_code, 200)
+        self.assertEqual(self.request("tools/call", request, jti="same").status_code, 200)
+        self.assertEqual(self.request("tools/call", request, jti="same").status_code, 403)
         self.assertEqual(mcp.app.state.executed, 1)
 
     def test_denied_requests_do_not_execute(self):

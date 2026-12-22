@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -28,9 +29,15 @@ def payload(text, **options):
 
 
 def events(response):
+    if response.headers.get("content-type", "").startswith("application/json"):
+        response.read()
+        yield response.json()
+        return
     for line in response.iter_lines():
         if line.startswith("data:"):
             value = line[5:].strip()
+            if not value:
+                continue
             yield value if value == "[DONE]" else json.loads(value)
 
 
@@ -52,6 +59,7 @@ class Lab:
         self.children = {}
         self.secret = secrets.token_hex(32)
         self.mcp_secret = secrets.token_hex(32)
+        self.guard_secret = secrets.token_hex(32)
         self.run_id = "lab-" + secrets.token_hex(8)
         self.model = args.deepseek_model if self.live else self.run_id
         self.directory = ROOT / ".local" / self.run_id
@@ -75,18 +83,24 @@ class Lab:
                                     "--host", HOST, "--port", "{port}", "--no-access-log"], **env)
 
     def java(self, name, module, **env):
-        jar = ROOT / module / "target" / f"{module}-0.0.1-SNAPSHOT.jar"
-        if not jar.is_file():
-            raise RuntimeError("First run mvn package with JDK 21")
+        # Windows locks running JARs. All processes in this run use a private snapshot.
+        jar = self.directory / f"{module}.jar"
+        if not jar.exists():
+            build = ROOT / module / "target" / jar.name
+            if not build.is_file():
+                raise RuntimeError("Build this version with JDK 21 first (remove -SkipBuild)")
+            shutil.copyfile(build, jar)
         java = Path(os.environ["JAVA_HOME"]) / "bin" / "java" if "JAVA_HOME" in os.environ else "java"
         return self.start(name, [java, "-Xmx384m", "-jar", jar, "--server.port={port}",
                                  "--server.address=127.0.0.1"], **env)
 
     def start_guard(self):
-        self.guard = self.python("guard", PG_BACKEND=self.args.backend, PG_MODEL_DIR=os.getenv("PG_MODEL_DIR", ""))
+        self.guard = self.python("guard", PG_BACKEND=self.args.backend, PG_MODEL_DIR=os.getenv("PG_MODEL_DIR", ""),
+                                 SHIELDGATE_GUARD_SECRET=self.guard_secret)
 
     def start_gateway(self, name="gateway", **extra):
         env = dict(SHIELDGATE_GUARD_URL=self.guard, SHIELDGATE_GUARD_BACKEND=self.args.backend,
+                   SHIELDGATE_GUARD_SECRET=self.guard_secret,
                    SHIELDGATE_GUARD_TIMEOUT_MS=5000 if self.args.backend == "promptguard" else 1200,
                    SHIELDGATE_MODEL=self.model, SHIELDGATE_JWT_SECRET=self.secret,
                    SPRING_DATA_REDIS_HOST=HOST, SPRING_DATA_REDIS_PORT=self.args.redis_port,
@@ -97,6 +111,8 @@ class Lab:
         else:
             env.update(SHIELDGATE_MODEL_URL=self.mock, SHIELDGATE_UPSTREAM_URI=self.mock,
                        SHIELDGATE_RPM=100000, SHIELDGATE_TPM=50000000)
+        if name == "gateway" and not self.live:
+            env["SHIELDGATE_LAB_ENABLED"] = "true"
         if self.mcp:
             env.update(SHIELDGATE_MCP_URL=self.mcp, SHIELDGATE_MCP_SECRET=self.mcp_secret)
         if os.getenv("SPRING_DATA_REDIS_PASSWORD"):
@@ -108,7 +124,8 @@ class Lab:
             if self.children[name].poll() is not None:
                 break
             try:
-                if self.client.get(url, timeout=1).status_code in (200, 404):
+                headers = {"Authorization": "Bearer " + self.guard_secret} if name == "guard" else {}
+                if self.client.get(url, headers=headers, timeout=1).status_code in ((200,) if name == "guard" else (200, 404)):
                     return
             except httpx.HTTPError:
                 pass
@@ -166,14 +183,20 @@ class Lab:
             self.stop(name)
         self.client.close()
         self.redis.close()
+        for module in ("shieldgate-gateway", "mock-upstream"):
+            (self.directory / f"{module}.jar").unlink(missing_ok=True)
 
 
 def demo(lab):
-    print("输入文本或 /tools、/ticket SG-1001、/export support 5、/cut、/quit")
+    print("输入文本或 /json 你好、/tools、/ticket SG-1001、/export support 5、/cut、/quit")
     while True:
         text = input("> ")
         if text == "/quit":
             return
+        if text.startswith("/json "):
+            reply = lab.post(text[6:], role=lab.args.role, options={"stream": False})
+            print("HTTP", reply.status_code, json.dumps(reply.json(), ensure_ascii=False))
+            continue
         with lab.client.stream("POST", lab.url + "/v1/chat/completions",
                                json=payload(text), headers=lab.headers(role=lab.args.role)) as reply:
             print("HTTP", reply.status_code, reply.headers.get("x-shieldgate-guard", "-"), flush=True)
