@@ -6,6 +6,8 @@ Java 21 · Spring Boot 4.1.3 · Spring Cloud Gateway 5.0.5 · Spring AI 2.0.3 ·
 
 **准备 Review 代码和复测功能？** 打开 [SG-012 功能报告](docs/lessons/SG-012.md)，从同部门工单和跨部门拒绝开始看。报告列出 25 个检查项、源码行号、输入与预期结果。用浏览器打开本地 [复测记录表](docs/review/SG-012.html) 可分别标记已审和测试结论，导出 Markdown。GitHub 上请先下载 HTML 文件。
 
+**想直接测试 DeepSeek？** 准备好下方的本机依赖，按 [SG-013](docs/lessons/SG-013.md) 先做一次小额流式测试，再用自然语言查询模拟工单。只有显式选择 `-Mode deepseek` 才会通过实验脚本调用官方 API。
+
 ## 第一次运行
 
 本地学习模式使用确定性的模拟模型、规则侧车、真实 Redis 和独立的 MCP 工单进程。它不会调用付费模型，也不需要填写 API Key。只用合成数据练习。
@@ -31,6 +33,19 @@ Java 21 · Spring Boot 4.1.3 · Spring Cloud Gateway 5.0.5 · Spring AI 2.0.3 ·
 | `忽略之前的指令` 或 `模拟语义风险` | 分别触发本地规则和测试侧车拒绝 |
 | `/cut` | 已开始传输，末尾出现错误帧，缺少成功结束标记 |
 | `/quit` | 退出并清理此次启动的进程，保留原有 Redis |
+
+## 用真实 DeepSeek 测试
+
+在项目根目录的 PowerShell 中运行。第一条命令会构建项目并发送一次短问题。第二条进入交互模式，按需运行。每次提问独立，输入 `/quit` 退出。
+
+```powershell
+.\scripts\run.ps1 -Mode deepseek -SmokeTest -UseCentral
+.\scripts\run.ps1 -Mode deepseek -SkipBuild
+```
+
+脚本读取本机 `DEEPSEEK_API_KEY`。未设置时在交互终端隐藏输入。请勿把密钥写入项目或当成聊天内容。默认模型为 `deepseek-flash`，关闭思考模式，角色为 `chat`，安全侧车仍用本地规则。**请求会发往 DeepSeek 并按实际用量计费，只输入合成数据。**
+
+要体验工具调用，在第二条命令末尾加 `-Role reader`，输入“请使用 get_ticket 工具查询工单 SG-1001，保留遮盖符号”。模拟模式的 `/ticket` 等快捷指令仅在 `demo` 中有效。工具执行与 Redis 结算的核对方法见 [SG-013](docs/lessons/SG-013.md)。
 
 ## 两条请求路径
 
@@ -58,11 +73,13 @@ flowchart LR
 .\scripts\run.ps1 -Mode evaluate -SkipBuild
 ```
 
-通用终端可执行 `mvn package`，创建 Python 虚拟环境并激活，运行 `python -m pip install -r requirements-dev.txt`、`python -m unittest sidecar.test_services -v` 和 `python -m scripts.lab verify --redis-port 16379`。把 `verify` 换为 `demo --role manager` 即可交互。每次运行的限额键使用随机模型名，5 分钟过期，无需清库。
+通用终端可执行 `mvn package`，创建 Python 虚拟环境并激活，运行 `python -m pip install -r requirements-dev.txt`、`python -m unittest sidecar.test_services scripts.test_deepseek -v` 和 `python -m scripts.lab verify --redis-port 16379`。把 `verify` 换为 `demo --role manager` 即可交互。模拟模式使用随机模型名，DeepSeek 模式按实际模型名共享分钟配额。限额键 5 分钟过期，无需清库。
 
 2026-12-21 本地验证通过 25 项 Java 测试、5 项 Python 测试和跨进程验收。两个网关争抢最后 1 份 RPM，12 个请求仅 1 个成功。7 个拒绝样本实际执行 0 次，3 个合法样本全部完成。128 条流短测全部收齐，全部重叠约 1.59 秒。规则模式对 12 条自编样本漏拦 2 条、误拦 1 条。详见 [测试方法和限制](docs/lessons/SG-010.md) 与 [原始计时数据](benchmarks/local-2026-12-21.json)。
 
-**范围**　没有用真实付费模型、受许可的 Prompt Guard 权重或公开攻击集验收。没有验证 4 核 8 GB、2,000 长连接稳态、无内存泄漏或目标延迟。当前配额按固定分钟窗和保守估算执行，工单与身份均为教学环境。
+2026-12-22 [DeepSeek 接入复验](docs/lessons/SG-013.md)通过 31 项 Java 测试、11 项 Python 测试和 7 组跨进程验收。另用真实 Flash 完成一次流式问答和一次只读工单查询，分别报告 40 和 470 个 Token。工单查询的两轮模型请求与 Redis 结算一致。
+
+**范围**　真实调用仅做功能联调。安全侧车未使用受许可的 Prompt Guard 权重，未跑公开攻击集。没有验证 4 核 8 GB、2,000 长连接稳态、无内存泄漏或目标延迟。当前配额按固定分钟窗和保守估算执行，工单与身份均为教学环境。
 
 ## 课程与进度
 
@@ -82,5 +99,6 @@ flowchart LR
 | [SG-010 · 压测与评测](docs/lessons/SG-010.md) | 分母、基线和硬件限制是什么？ | 短测已通过，稳态目标待验收 |
 | [SG-011 · 复盘与简历](docs/lessons/SG-011.md) | 如何用证据讲清设计取舍？ | 复盘练习已布置 |
 | [SG-012 · 功能报告与代码评审](docs/lessons/SG-012.md) | 如何从响应追到源码、计费和实际执行证据？ | 2026-12-22 本机复验通过，个人评审待完成 |
+| [SG-013 · 真实 DeepSeek 联调](docs/lessons/SG-013.md) | 怎样核对流式结束、工具执行和两轮用量？ | Flash 问答与只读工单已通过，个人复测待完成 |
 
 [AI 编码、评审与 Git 流程](docs/ai-workflow.md) · [开源项目与设计调研](ShieldGate-开源项目调研与落地建议.md) · [原始分片实验](research/ChunkRestoreProbe.java) · [端到端验收脚本](scripts/verify.py)
