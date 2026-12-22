@@ -4,7 +4,7 @@
 
 Java 21 · Spring Boot 4.1.3 · Spring Cloud Gateway 5.0.5 · Spring AI 2.0.3 · Redis Lua · Resilience4j 2.3.0 · Python FastAPI
 
-**本次评审和复测**　先看 [SG-014 评审整改与复测](docs/lessons/SG-014.md)。按报告的 12 个编号查实现和测试，或从下方的 QQ 号和工单示例开始。升级后先在旧交互窗口输入 `/quit`，首次启动时去掉 `-SkipBuild`，使用新构建的程序。
+**最新复审**　[SG-015 复现与修复](docs/lessons/SG-015.md) 逐条对照 5 组问题，记录卡号边界、工具输出复检、签名凭据、监控和长工单的配额验证。上一轮 12 项整改见 [SG-014](docs/lessons/SG-014.md)。升级后先在旧交互窗口输入 `/quit`，首次启动时去掉 `-SkipBuild`，使用新构建的程序。
 
 [SG-012 功能报告](docs/lessons/SG-012.md) 保留了早期版本的 25 个检查项、源码行号和预期结果。用浏览器打开本地 [复测记录表](docs/review/SG-012.html) 可以分别标记已审和测试结论，再导出 Markdown。GitHub 上请先下载 HTML 文件。
 
@@ -29,6 +29,7 @@ Java 21 · Spring Boot 4.1.3 · Spring Cloud Gateway 5.0.5 · Spring AI 2.0.3 ·
 | `联系 13800138000` | 客户端收回原文，模型收到随机假名 |
 | `/inspect qq 7654321` | 模拟模型应报告 `明文命中=false 假名=true`。用[对照实验](docs/lessons/SG-007.md#为什么原样返回号码不能证明脱敏成功)区分带标签的 QQ 号和普通数字 |
 | `/inspect 138-0013-8000` | 带分隔符的测试手机号也会被替换 |
+| `/inspect 银行卡号：0000 0000 0000 0001 1000元` | 模拟模型报告 `明文命中=false 假名=true`。金额是否保留在假名外可查 [SG-015 的单测](docs/lessons/SG-015.md) |
 | `/json 你好` | 一次性返回完整的 JSON 响应 |
 | `/tools` | manager 有两个工具，reader 仅查询，chat 没有工具 |
 | `/ticket SG-1001` | 同部门工单，电话显示为 `[REDACTED]` |
@@ -65,7 +66,7 @@ flowchart LR
   I -->|文本| J["按请求增量还原"] --> K["SSE 或完整 JSON"]
   I -->|首轮工具调用| L["ToolCallback 二次鉴权"]
   L --> M["Redis 预占第二轮配额"] --> N["MCP 工单服务"]
-  N --> O["遮盖工具结果并复检"] --> I
+  N --> O["遮盖工具结果并复检"] --> P["重估输入，必要时追加 TPM"] --> I
 ```
 
 实验路由默认关闭，启用时还须绑定 `127.0.0.1`。使用 `prod` 配置时，管理端口默认独立监听 `127.0.0.1:18090`。手动启动需为网关和风控侧车配置同一份独立的 `SHIELDGATE_GUARD_SECRET`。部署前阅读 [接口、配置与信任边界](docs/lessons/SG-005.md) 和 [真实侧车接入](docs/lessons/SG-008.md)。
@@ -82,9 +83,11 @@ flowchart LR
 
 通用终端可执行 `mvn package`，创建 Python 虚拟环境并激活，运行 `python -m pip install -r requirements-dev.txt`、`python -m unittest sidecar.test_services scripts.test_deepseek -v` 和 `python -m scripts.lab verify --redis-port 16379`。把 `verify` 换为 `demo --role manager` 即可交互。模拟模式使用随机模型名，DeepSeek 模式按实际模型名共享分钟配额。分钟账本和单轮回执约 5 分钟过期，无需清库。
 
-**当前版本 [7e87b5c](https://github.com/jackdfdfds/-/commit/7e87b5c9da8d9a1d5aa38d5830f80c08f85e5b39)**　2026-12-22 使用模拟模型和本机 Docker Redis 验证，39 项 Java、14 项 Python 和 10 组跨进程验收全部通过。7 次越权请求均未执行工具，4 次合法请求全部执行。两次独立实验分别耗尽第二轮 RPM、TPM，均未执行工单操作。
+**最新复审 [7dde4ae](https://github.com/jackdfdfds/-/commit/7dde4ae86916f2a9cb0acd2c3260e27b491ee2bd)**　2026-12-22 使用模拟模型、规则侧车及本机 Docker Redis，43 项 Java、18 项 Python 和 13 组端到端及 Redis 验收全部通过。工具结果被拒或复检服务不可用时，保留首轮确切用量。剩余 900 TPM 时，2,000 字测试工单已读取，追加额度被拒，第二轮模型没有执行。详见 [SG-015](docs/lessons/SG-015.md)。
 
-[本轮原始数据](benchmarks/local-2026-12-22.json)记录了 128/128 条模拟流完整结束，共同活跃 1.176 秒。普通首段相对直连的延迟差值 P99 为 49.28 ms，假名开头时为 213.31 ms。每组仅 20 对，P99 等于样本最大值。参与规则调整的 12 条合成样本中，6 条风险输入全部被拒，6 条正常输入误拒 1 条。
+**上一轮 [7e87b5c](https://github.com/jackdfdfds/-/commit/7e87b5c9da8d9a1d5aa38d5830f80c08f85e5b39)**　2026-12-22 使用模拟模型和本机 Docker Redis 验证，39 项 Java、14 项 Python 和 10 组跨进程验收全部通过。7 次越权请求均未执行工具，4 次合法请求全部执行。两次独立实验分别耗尽第二轮初次预占所需的 RPM、TPM，均未执行工单操作。
+
+[SG-014 原始数据](benchmarks/local-2026-12-22.json)记录了 128/128 条模拟流完整结束，共同活跃 1.176 秒。普通首段相对直连的延迟差值 P99 为 49.28 ms，假名开头时为 213.31 ms。每组仅 20 对，P99 等于样本最大值。参与规则调整的 12 条合成样本中，6 条风险输入全部被拒，6 条正常输入误拒 1 条。
 
 **历史基线**　2026-12-21 本地验证通过 25 项 Java 测试、5 项 Python 测试和跨进程验收。两个网关争抢最后 1 份 RPM，12 个请求仅 1 个成功。7 个拒绝样本实际执行 0 次，3 个合法样本全部完成。128 条流短测全部收齐，全部重叠约 1.59 秒。规则模式对 12 条自编样本漏拦 2 条、误拦 1 条。详见 [测试方法和限制](docs/lessons/SG-010.md) 与 [原始计时数据](benchmarks/local-2026-12-21.json)。
 
@@ -112,5 +115,6 @@ flowchart LR
 | [SG-012 · 功能报告与代码评审](docs/lessons/SG-012.md) | 如何从响应追到源码、计费和实际执行证据？ | 2026-12-22 本机复验通过，个人评审待完成 |
 | [SG-013 · 真实 DeepSeek 联调](docs/lessons/SG-013.md) | 密钥从哪里读取？怎样核对流式结束、工具执行和两轮用量？ | Flash 问答与只读工单已通过，已补充密钥答疑，个人复测待完成 |
 | [SG-014 · 评审整改与复测](docs/lessons/SG-014.md) | 怎么验证模型只收到假名、配额如实退回、越权工具没有执行？ | 12 项已整改，本地回归通过，个人复测待完成 |
+| [SG-015 · 复现与修复](docs/lessons/SG-015.md) | 两次 429 都能说明工具没执行吗？怎样对照审计和 Redis？ | 5 组复审项已核验，自动化通过，个人复测待完成 |
 
 [AI 编码、评审与 Git 流程](docs/ai-workflow.md) · [开源项目与设计调研](ShieldGate-开源项目调研与落地建议.md) · [原始分片实验](research/ChunkRestoreProbe.java) · [端到端验收脚本](scripts/verify.py)
