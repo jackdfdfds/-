@@ -43,7 +43,7 @@ Java 21 · Spring Boot 4.1.3 · Spring Cloud Gateway 5.0.5 · Spring AI 2.0.3 ·
 .\scripts\run.ps1 -Mode deepseek -SkipBuild
 ```
 
-脚本读取本机 `DEEPSEEK_API_KEY`。未设置时在交互终端隐藏输入。请勿把密钥写入项目或当成聊天内容。默认模型为 `deepseek-flash`，关闭思考模式，角色为 `chat`，安全侧车仍用本地规则。**请求会发往 DeepSeek 并按实际用量计费，只输入合成数据。**
+脚本读取本机 `DEEPSEEK_API_KEY`。未设置时在交互终端隐藏输入。若没有出现输入提示，可[检查密钥配置范围](docs/lessons/SG-013.md#为什么没有手动输入-api-key-也能收到回答)。请勿把密钥写入项目或当成聊天内容。默认模型为 `deepseek-flash`，关闭思考模式，角色为 `chat`，安全侧车仍用本地规则。**请求会发往 DeepSeek 并按实际用量计费，只输入合成数据。**
 
 要体验工具调用，在第二条命令末尾加 `-Role reader`，输入“请使用 get_ticket 工具查询工单 SG-1001，保留遮盖符号”。模拟模式的 `/ticket` 等快捷指令仅在 `demo` 中有效。工具执行与 Redis 结算的核对方法见 [SG-013](docs/lessons/SG-013.md)。
 
@@ -99,6 +99,6 @@ flowchart LR
 | [SG-010 · 压测与评测](docs/lessons/SG-010.md) | 分母、基线和硬件限制是什么？ | 短测已通过，稳态目标待验收 |
 | [SG-011 · 复盘与简历](docs/lessons/SG-011.md) | 如何用证据讲清设计取舍？ | 复盘练习已布置 |
 | [SG-012 · 功能报告与代码评审](docs/lessons/SG-012.md) | 如何从响应追到源码、计费和实际执行证据？ | 2026-12-22 本机复验通过，个人评审待完成 |
-| [SG-013 · 真实 DeepSeek 联调](docs/lessons/SG-013.md) | 怎样核对流式结束、工具执行和两轮用量？ | Flash 问答与只读工单已通过，个人复测待完成 |
+| [SG-013 · 真实 DeepSeek 联调](docs/lessons/SG-013.md) | 密钥从哪里读取？怎样核对流式结束、工具执行和两轮用量？ | Flash 问答与只读工单已通过，已补充密钥答疑，个人复测待完成 |
 
 [AI 编码、评审与 Git 流程](docs/ai-workflow.md) · [开源项目与设计调研](ShieldGate-开源项目调研与落地建议.md) · [原始分片实验](research/ChunkRestoreProbe.java) · [端到端验收脚本](scripts/verify.py)
