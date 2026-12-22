@@ -25,7 +25,7 @@ Java 21 · Spring Boot 4.1.3 · Spring Cloud Gateway 5.0.5 · Spring AI 2.0.3 ·
 | 在交互窗口输入 | 观察结果 |
 | --- | --- |
 | `联系 13800138000` | 客户端收回原文，模型收到随机假名 |
-| `/inspect 联系 13800138000` | 模拟模型报告是否见到明文、是否见到假名 |
+| `/inspect 联系 13800138000` | 模拟模型检查部分手机号、邮箱格式和假名前缀。[7 位 QQ 号的对照实验](docs/lessons/SG-007.md#为什么原样返回号码不能证明脱敏成功)说明检查范围 |
 | `/tools` | manager 有两个工具，reader 仅查询，chat 没有工具 |
 | `/ticket SG-1001` | 同部门工单，电话显示为 `[REDACTED]` |
 | `/ticket SG-2001` 或 `/export support 21` | HTTP 403，工单操作未执行 |
@@ -93,7 +93,7 @@ flowchart LR
 | [SG-004 · 链路追踪](docs/lessons/SG-004.md) | 200 和取消为什么可能同时出现？ | 已通过 |
 | [SG-005 · 受管聊天链路](docs/lessons/SG-005.md) | 怎样把 WebFlux、JWT、Spring AI 和 SSE 串起来？ | 本地已通过 |
 | [SG-006 · RPM 与 TPM](docs/lessons/SG-006.md) | 工具循环和断流怎么计费？ | 本地已通过 |
-| [SG-007 · 跨分片还原](docs/lessons/SG-007.md) | 为什么只保留可能命中的尾巴？ | 本地已通过 |
+| [SG-007 · 跨分片还原](docs/lessons/SG-007.md) | 收到原号码能证明脱敏成功吗？为什么只保留可能命中的尾巴？ | 还原已通过，已验证 7 位 QQ 号未被识别 |
 | [SG-008 · 防注入与降级](docs/lessons/SG-008.md) | 为什么风险判定不能触发降级？ | 故障路径已通过，真实权重待验收 |
 | [SG-009 · MCP 工单授权](docs/lessons/SG-009.md) | 为什么隐藏工具后仍要二次鉴权？ | 模拟业务已通过 |
 | [SG-010 · 压测与评测](docs/lessons/SG-010.md) | 分母、基线和硬件限制是什么？ | 短测已通过，稳态目标待验收 |
