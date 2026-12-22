@@ -29,6 +29,36 @@ class PromptGuardTest {
     }
 
     @Test
+    void missingCredentialCountsAsUnavailableWithoutFallback() {
+        var metrics = new SimpleMeterRegistry();
+        var guard = new PromptGuard("http://127.0.0.1:1", 200, "demo", .5, "", metrics);
+        StepVerifier.create(guard.check("ok", true))
+                .expectErrorMatches(e -> e instanceof Failure f && f.status() == 503).verify();
+        assertEquals(1, metrics.get("shieldgate.guard").tag("result", "unavailable").counter().count());
+    }
+
+    @Test
+    void authenticationFailuresAreCountedOnceAndNeverOpenTheBreakerOrDegrade() {
+        var calls = new AtomicInteger();
+        var upstream = HttpServer.create().host("127.0.0.1").port(0)
+                .handle((req, res) -> res.status(calls.incrementAndGet() % 2 == 1 ? 401 : 403).send()).bindNow();
+        try {
+            var metrics = new SimpleMeterRegistry();
+            var guard = new PromptGuard("http://127.0.0.1:" + upstream.port(), 3000, "demo", .5, GUARD_KEY, metrics);
+            for (int i = 0; i < 6; i++) {
+                StepVerifier.create(guard.check("ok", true))
+                        .expectErrorMatches(e -> e instanceof Failure f && f.status() == 503
+                                && "guard_unavailable".equals(f.getMessage())).verify(Duration.ofSeconds(5));
+            }
+            assertEquals(6, calls.get());
+            assertEquals(6, metrics.get("shieldgate.guard").tag("result", "unavailable").counter().count());
+            assertEquals(0, metrics.get("shieldgate.guard.open").gauge().value());
+        } finally {
+            upstream.disposeNow();
+        }
+    }
+
+    @Test
     void semanticRejectionNeverDegradesOrOpensTheBreaker() {
         var calls = new AtomicInteger();
         var upstream = HttpServer.create().host("127.0.0.1").port(0)

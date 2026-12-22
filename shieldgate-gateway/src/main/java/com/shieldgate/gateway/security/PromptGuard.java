@@ -80,12 +80,12 @@ public final class PromptGuard {
         String copy = FORMAT.matcher(normalized).replaceAll("");
         if (copy.isBlank()) return Mono.error(new Failure(400, "invalid_request"));
         if (INJECTION.matcher(SPACED_HAN.matcher(copy).replaceAll("")).find()) return reject("local");
-        if (client == null) return Mono.error(new Failure(503, "guard_unavailable"));
+        if (client == null) return Mono.error(this::unavailable);
 
         return client.post().uri("/score").bodyValue(Map.of("text", copy))
                 .retrieve()
                 .onStatus(s -> s.value() == 413, r -> Mono.just(new Failure(413, "prompt_too_long")))
-                .onStatus(s -> s.value() == 401 || s.value() == 403, r -> Mono.just(new Failure(503, "guard_unavailable")))
+                .onStatus(s -> s.value() == 401 || s.value() == 403, r -> Mono.just(unavailable()))
                 .bodyToMono(JsonNode.class)
                 .switchIfEmpty(Mono.error(new IllegalStateException()))
                 .map(this::score)
@@ -96,9 +96,13 @@ public final class PromptGuard {
                 .flatMap(score -> score >= threshold ? reject("semantic") : permit(Mode.FULL))
                 .onErrorResume(e -> !(e instanceof Failure), e -> {
                     if (allowFallback) return permit(Mode.DEGRADED);
-                    count("unavailable");
-                    return Mono.error(new Failure(503, "guard_unavailable"));
+                    return Mono.error(unavailable());
                 });
+    }
+
+    private Failure unavailable() {
+        count("unavailable");
+        return new Failure(503, "guard_unavailable");
     }
 
     private double score(JsonNode body) {

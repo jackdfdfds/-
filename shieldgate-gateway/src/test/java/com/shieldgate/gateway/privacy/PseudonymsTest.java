@@ -2,6 +2,7 @@ package com.shieldgate.gateway.privacy;
 
 import java.util.List;
 import java.util.Random;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -44,6 +45,35 @@ class PseudonymsTest {
             var visible = new StringBuilder();
             upstream.chars().forEach(c -> visible.append(lookup.accept(String.valueOf((char) c))));
             assertEquals(raw, visible.append(lookup.finish()).toString());
+        }
+    }
+
+    @Test
+    void cardEndsBeforeIndependentYearsAndAmountsInBothDirections() {
+        String label = "银行卡号：";
+        var lookup = new Pseudonyms();
+        for (var sample : List.of(
+                List.of("6222021234567890", " 2026年到期"),
+                List.of("6222 0212 3456 7890", " 1000元"),
+                List.of("6222021234567890", " 100元"),
+                List.of("6222 0212 3456 7890", " 9.99 元"),
+                List.of("6222-0212-3456-7890", " 123"),
+                List.of("6222 0212 3456 7890", "，2026年到期"),
+                List.of("００００　００００　００００　０００１", "　９９元"),
+                List.of("0000 0000 0000 0000 123", " 2026年"),
+                List.of("0000-0000-0000-0000-12", " 100元"),
+                List.of("0000 0000 0000 1", " 100元"),
+                List.of("00000000\u200b00000000001", " 20261231"),
+                List.of("0000000000001", " 2026年"))) {
+            String card = sample.get(0);
+            String suffix = sample.get(1);
+            String raw = label + card + suffix;
+            assertEquals(label + "[REDACTED]" + suffix, Pseudonyms.redact(raw));
+            String masked = lookup.mask(raw);
+            assertTrue(masked.matches(label + "\\[\\[SG-[0-9a-f]{32}]]" + Pattern.quote(suffix)));
+            assertEquals(lookup.mask(label + card) + suffix, masked);
+            assertEquals(raw, lookup.accept(masked.substring(0, 12)) + lookup.accept(masked.substring(12))
+                    + lookup.finish());
         }
     }
 

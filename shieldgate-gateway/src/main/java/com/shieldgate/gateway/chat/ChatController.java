@@ -112,10 +112,16 @@ public final class ChatController {
             metrics.counter("shieldgate.cancelled").increment();
         }).onErrorResume(error -> {
             Failure failure = safeFailure(error);
-            if ("prompt_rejected".equals(failure.getMessage())) audit.guard = "rejected";
+            if ("prompt_rejected".equals(failure.getMessage())
+                    || (audit.conversation != null && "blocked".equals(audit.conversation.toolResult))) {
+                audit.guard = "rejected";
+            }
             if ("guard_unavailable".equals(failure.getMessage())) audit.guard = "unavailable";
             if (!response.isCommitted() && (!streaming.get() || !started.get())) {
                 streaming.set(false);
+                if ("rejected".equals(audit.guard) || "unavailable".equals(audit.guard)) {
+                    headers.set("X-ShieldGate-Guard", audit.guard);
+                }
                 headers.setContentType(MediaType.APPLICATION_JSON);
                 response.setStatusCode(HttpStatusCode.valueOf(failure.status()));
                 if (failure.status() == 401) headers.set("WWW-Authenticate", "Bearer");

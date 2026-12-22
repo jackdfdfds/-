@@ -21,6 +21,8 @@ public final class Quota {
             RedisScript.of("return math.floor(tonumber(redis.call('TIME')[1]) / 60)", Long.class);
     private static final RedisScript<Long> RESERVE =
             RedisScript.of(new ClassPathResource("quota/reserve.lua"), Long.class);
+    private static final RedisScript<Long> INCREASE =
+            RedisScript.of(new ClassPathResource("quota/increase.lua"), Long.class);
     private static final RedisScript<Long> SETTLE =
             RedisScript.of(new ClassPathResource("quota/settle.lua"), Long.class);
     private final ReactiveStringRedisTemplate redis;
@@ -42,7 +44,7 @@ public final class Quota {
 
     public static final class Lease {
         private final List<String> keys;
-        private final int reserved;
+        private volatile int reserved;
         private volatile boolean dispatched;
         private volatile Integer actual;
 
@@ -89,6 +91,24 @@ public final class Quota {
                 return Mono.just(new Lease(keys, estimate));
             });
         });
+    }
+
+    /** Reprice a read-only tool response before the second model request is sent. */
+    public Mono<Void> ensureTokens(Lease lease, int estimate) {
+        if (estimate <= lease.reserved) return Mono.empty();
+        return redis.execute(INCREASE, lease.keys, List.of(Integer.toString(estimate), Integer.toString(tpm)))
+                .single().timeout(Duration.ofSeconds(2))
+                .onErrorMap(e -> new Failure(503, "quota_unavailable"))
+                .flatMap(code -> {
+                    if (code == -2) {
+                        count("tpm");
+                        return Mono.error(new Failure(429, "tpm_exceeded"));
+                    }
+                    if (code != 1) return Mono.error(new Failure(503, "quota_unavailable"));
+                    lease.reserved = estimate;
+                    count("increased");
+                    return Mono.empty();
+                });
     }
 
     private Mono<Void> settle(Lease lease) {

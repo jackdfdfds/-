@@ -67,14 +67,39 @@ class TicketTests(unittest.TestCase):
     def tearDown(self):
         self.client.__exit__(None, None, None)
 
-    def request(self, method, params, **overrides):
+    def request(self, method, params, *, duplicate=False, **overrides):
         now = int(time.time())
         claims = dict(iss="https://gateway.shieldgate.local", sub="learner", aud="shieldgate-mcp",
                       exp=now+30, iat=now, jti=secrets.token_hex(16), role="reader", scope="get_ticket",
                       tenant="demo", dept="support")
         bearer = jwt.encode({**claims, **overrides}, self.key, algorithm="HS256")
+        headers = [("Authorization", "Bearer " + bearer)]
+        if duplicate:
+            headers.append(("authorization", "Bearer different"))
         return self.client.post("/mcp", json={"id": 1, "method": method, "params": params, "jsonrpc": "2.0"},
-                                headers={"Authorization": "Bearer " + bearer})
+                                headers=headers)
+
+    def test_duplicate_credentials_rejected_before_nonce_consumption(self):
+        request = {"name": "get_ticket", "arguments": {"id": "SG-1001"}}
+        self.assertEqual(self.request("tools/call", request, duplicate=True, jti="dup").status_code, 401)
+        self.assertEqual(mcp.app.state.executed, 0)
+        self.assertEqual(self.request("tools/call", request, jti="dup").status_code, 200)
+
+    def test_only_iat_gets_small_clock_tolerance(self):
+        now = int(time.time())
+        for claims, status in (({"iat": now + 3, "exp": now + 33}, 200),
+                               ({"iat": now + 10, "exp": now + 30}, 401),
+                               ({"iat": now + 2, "exp": now + 33}, 401),
+                               ({"iat": now - 30, "exp": now}, 401),
+                               ({"iat": str(now)}, 401), ({"nbf": now + 2}, 401)):
+            with self.subTest(claims=claims):
+                self.assertEqual(self.request("initialize", {}, **claims).status_code, status)
+
+    def test_signing_keys_with_whitespace_prevent_startup(self):
+        for key in (" " * 32, "a" * 32 + " ", "a" * 16 + "\t" + "b" * 16, "a" * 30 + "\u00a0a"):
+            with self.subTest(length=len(key)), patch.dict(os.environ, {"SHIELDGATE_MCP_SECRET": key}):
+                with self.assertRaises(RuntimeError), TestClient(mcp.app):
+                    pass
 
     def test_discovery_and_scoped_read(self):
         self.assertEqual(self.request("initialize", {}).json()["result"]["protocolVersion"], mcp.VERSION)

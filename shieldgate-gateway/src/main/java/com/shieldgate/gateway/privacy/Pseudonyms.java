@@ -16,6 +16,13 @@ public final class Pseudonyms {
     private static final String LABEL_END = "\\h*+(?:[是为]\\h*+)?(?:[:：=＝]\\h*+)?";
     private static final Pattern NEEDS_VIEW = Pattern.compile("[\\p{Cf}！-～　\\x{a0}]");
     private static final Pattern KEY = Pattern.compile("(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}", Pattern.CASE_INSENSITIVE);
+    // After 13 digits an entire new group may instead be a date or an amount.
+    // Keep explicit units outside the value. Otherwise prefer the longest complete
+    // space-separated group (e.g. the last three digits of a 19-digit card).
+    private static final String CARD = String.join("|",
+            "\\d(?:-?\\d){12,18}(?!-?\\d)",
+            "\\d(?:[ -]?\\d){12,18}?(?= \\d++(?:\\.\\d++)?\\h*+(?:元|年|月|日|块|圆))",
+            "\\d(?:[ -]?\\d){12,18}(?!\\d)");
     // Each alternative captures only the value. Keep the label and original typography intact.
     private static final Pattern PII = Pattern.compile(String.join("|",
             "(?<![\\w.+%-])([\\w.+%-]{1,64}@[\\w.-]{1,190}\\.[A-Za-z]{2,24})(?![\\w.-])",
@@ -25,7 +32,7 @@ public final class Pseudonyms {
             "(?:微信|(?<!\\w)wechat)\\h*+(?:号码?|账号|帐号|id)?" + LABEL_END
                     + "([a-z][a-z0-9_-]{5,19})(?![\\w@+%-]|\\.[\\w])",
             "(?:银行|信用|储蓄|借记)卡(?:号码?)?" + LABEL_END
-                    + "(\\d(?:[ -]?\\d){12,18})(?![ -]?\\d)",
+                    + "(" + CARD + ")",
             "(" + KEY.pattern() + ")"
     ), Pattern.CASE_INSENSITIVE);
     private final Map<String, String> originals = new HashMap<>();

@@ -1,6 +1,5 @@
 package com.shieldgate.gateway.security;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Set;
 
@@ -20,10 +19,10 @@ public final class TokenVerifier {
     public TokenVerifier(@Value("${shieldgate.jwt-secret:}") String secret,
                          @Value("${shieldgate.mcp-secret:}") String toolSecret,
                          @Value("${shieldgate.guard-secret:}") String guardSecret) {
-        byte[] key = secret.getBytes(StandardCharsets.UTF_8);
-        if ((!secret.isEmpty() && (key.length < 32 || secret.equals(toolSecret)))
+        byte[] key = SigningKeys.optional(secret);
+        if ((!secret.isEmpty() && secret.equals(toolSecret))
                 || (!guardSecret.isEmpty() && (guardSecret.equals(secret) || guardSecret.equals(toolSecret)))) {
-            throw new IllegalArgumentException("Use distinct signing keys of at least 32 bytes");
+            throw new IllegalArgumentException("Use distinct JWT, MCP and guard credentials");
         }
         decoder = secret.isEmpty() ? null : NimbusJwtDecoder
                 .withSecretKey(new SecretKeySpec(key, "HmacSHA256"))

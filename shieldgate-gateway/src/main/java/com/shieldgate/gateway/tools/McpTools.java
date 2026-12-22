@@ -1,6 +1,5 @@
 package com.shieldgate.gateway.tools;
 
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
@@ -17,6 +16,8 @@ import com.nimbusds.jwt.SignedJWT;
 import com.shieldgate.gateway.chat.Failure;
 import com.shieldgate.gateway.chat.Json;
 import com.shieldgate.gateway.security.Caller;
+import com.shieldgate.gateway.security.PromptGuard;
+import com.shieldgate.gateway.security.SigningKeys;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.ai.chat.model.ToolContext;
 import org.springframework.ai.tool.definition.ToolDefinition;
@@ -41,14 +42,15 @@ public final class McpTools {
     private final byte[] key;
     private final WebClient client;
     private final MeterRegistry metrics;
+    private final PromptGuard guard;
 
     public McpTools(@Value("${shieldgate.mcp-url:http://127.0.0.1:18083}") String url,
-                    @Value("${shieldgate.mcp-secret:}") String secret, MeterRegistry metrics) {
-        this.key = secret.getBytes(StandardCharsets.UTF_8);
-        if (key.length > 0 && key.length < 32) throw new IllegalArgumentException("Invalid MCP signing key");
+                    @Value("${shieldgate.mcp-secret:}") String secret, MeterRegistry metrics, PromptGuard guard) {
+        this.key = SigningKeys.optional(secret);
         this.client = WebClient.builder().baseUrl(url)
                 .codecs(config -> config.defaultCodecs().maxInMemorySize(16384)).build();
         this.metrics = metrics;
+        this.guard = guard;
     }
 
     public List<Map<String, Object>> definitions(Caller caller) {
@@ -63,13 +65,26 @@ public final class McpTools {
                     .findFirst().orElseThrow(Failure::denied);
             var tool = new AuthorizedTool(definition, (input, context) -> invoke(caller, definition, input));
             return tool.prepare(arguments, new ToolContext(Map.of("caller", caller)))
+                    // Only a redacted result that passes review may be used in the next prompt.
+                    .flatMap(result -> guard.check(result, false).thenReturn(result))
                     .onErrorMap(e -> !(e instanceof Failure), e -> unavailable())
-                    .doOnError(e -> count(e instanceof Failure f && f.status() == 403 ? "denied" : "failed"))
+                    .doOnError(e -> count(failureResult(e)))
                     .doOnSuccess(r -> count("success"));
         } catch (Failure denied) {
             count("denied");
             throw denied;
         }
+    }
+
+    /** Use the same low-cardinality outcomes for the audit record and the tool counter. */
+    public static String failureResult(Throwable error) {
+        if (!(error instanceof Failure failure)) return "failed";
+        return switch (failure.getMessage()) {
+            case "tool_denied" -> "denied";
+            case "prompt_rejected", "prompt_too_long", "invalid_request" -> "blocked";
+            case "guard_unavailable" -> "guard_failed";
+            default -> "failed";
+        };
     }
 
     private static Failure unavailable() { return new Failure(502, "tool_unavailable"); }

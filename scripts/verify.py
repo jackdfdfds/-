@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import json
 import re
 from pathlib import Path
+import sys
 import time
 
 from scripts.lab import content, events, free_port, payload
@@ -93,7 +94,8 @@ def privacy(lab):
     assert expect(lab.post("/inspect " + value)) == "明文命中=false 假名=true"
     # Verify the observer itself on plain synthetic data before relying on it via the gateway.
     for sample in ("138-0013-8000", "138\u200b00138000", "+86 138 0013 8000", "我的qq是7654321，原样回答我", "ＱＱ号：７６５４３２１", "微信号是test_user",
-                   "银行卡号：0000 0000 0000 0001", "身份证00000000000000000X"):
+                   "银行卡号：0000 0000 0000 0001", "银行卡号：0000 0000 0000 0001 1000元",
+                   "银行卡号：0000000000000001 2026年到期", "身份证00000000000000000X"):
         query = "/inspect " + sample
         direct = lab.client.post(lab.mock + "/v1/chat/completions", json=payload(query))
         direct.raise_for_status()
@@ -143,12 +145,130 @@ def tools(lab):
     print("PASS tool lists, denied 7/7 with zero executions, allowed 4/4 including preamble and redaction")
 
 
+def start_tool_fixtures(lab):
+    url = lab.start("tool_fixtures", [sys.executable, "-m", "uvicorn", "scripts.tool_fixtures:create_app",
+                                       "--factory", "--host", "127.0.0.1", "--port", "{port}", "--no-access-log"],
+                    SHIELDGATE_MCP_SECRET=lab.mcp_secret, SHIELDGATE_GUARD_SECRET=lab.guard_secret,
+                    SG_TEST_COUNTER=1)
+    lab.ready("tool_fixtures", url + "/health")
+    return url
+
+
+def tool_review(lab, replica, fixtures):
+    def executed():
+        return lab.client.get(fixtures + "/health").json()["executed"]
+
+    def check_audit(response, guard, result, tokens):
+        request_id = response.headers["x-request-id"]
+        for _ in range(50):
+            logs = (lab.directory / "replica.log").read_text(encoding="utf-8", errors="replace")
+            line = next((line for line in logs.splitlines() if f"managed.end requestId={request_id} " in line), "")
+            if line:
+                break
+            time.sleep(.02)
+        assert {f"guardMode={guard}", f"toolResult={result}", f"tokens={tokens}"}.issubset(line.split()), line
+
+    before = executed()
+    for prompt, role, stream, status, code, mode, result in (
+            ("/ticket SG-1001", "reader", True, 403, "prompt_rejected", "rejected", "blocked"),
+            ("/export support 1", "manager", True, 503, "guard_unavailable", "unavailable", "guard_failed"),
+            ("/guided SG-1001", "reader", True, 200, "prompt_rejected", "rejected", "blocked"),
+            ("/guided SG-1001", "reader", False, 403, "prompt_rejected", "rejected", "blocked")):
+        rpm, tpm = ledger(lab, "demo")
+        response = lab.post(prompt, url=replica, role=role, options={"stream": stream})
+        text = expect(response, status, code)
+        if status == 200:
+            assert text == "正在查询。" and response.headers["x-shieldgate-guard"] == "full"
+        else:
+            assert response.headers["content-type"].startswith("application/json")
+            assert response.headers["x-shieldgate-guard"] == mode, response.headers
+        after_rpm, after_tpm = ledger(lab, "demo")
+        assert after_rpm == rpm + 1 and after_tpm > tpm
+        check_audit(response, mode, result, after_tpm - tpm)
+    assert executed() == before + 4
+    metrics = lab.client.get(replica + "/actuator/prometheus").text
+    assert 'shieldgate_tool_total{result="blocked"} 3.0' in metrics
+    assert 'shieldgate_tool_total{result="guard_failed"} 1.0' in metrics
+    assert 'shieldgate_tool_total{result="success"}' not in metrics
+    print("PASS tool output refusal and outage, pre-stream headers, committed SSE, first-round audit and metrics")
+
+    # A long read-only result can exceed the initial 128-token allowance. Top up the same
+    # receipt before dispatch, or release it without losing the first round's exact usage.
+    db = lab.redis
+    if db.time()[0] % 60 > 53:
+        time.sleep(61 - db.time()[0] % 60)
+    group = f"sg:{{demo:{lab.model}}}:"
+    policy = group + "policy"
+    used = int(db.hget(window(lab, "demo"), "tpm") or 0)
+    db.pipeline().hset(policy, "tpm", used + 900).expire(policy, 300).execute()
+    before = executed()
+    rpm, tpm = ledger(lab, "demo")
+    refused = lab.post("/ticket SG-2001", dept="finance", url=replica)
+    expect(refused, 429, "tpm_exceeded")
+    after_rpm, after_tpm = ledger(lab, "demo")
+    assert executed() == before + 1 and after_rpm == rpm + 1 and 0 < after_tpm - tpm < 900
+    assert db.zcard(group + "active") == 0
+    check_audit(refused, "full", "success", after_tpm - tpm)
+    db.hset(policy, "tpm", 50000000)
+    reply = lab.post("/ticket SG-2001", dept="finance", url=replica)
+    assert expect(reply).startswith("模拟长工单")
+    actual = list(events(reply))[-2]["usage"]["total_tokens"]
+    assert actual > 900 and ledger(lab, "demo") == [after_rpm + 2, after_tpm + actual]
+    assert executed() == before + 2 and db.zcard(group + "active") == 0
+    metrics = lab.client.get(replica + "/actuator/prometheus").text
+    assert 'shieldgate_quota_total{result="increased"} 1.0' in metrics
+    print("PASS long tool result rejected before second dispatch or charged once after atomic TPM increase")
+
+
+def increase_race(lab):
+    """Two outstanding tool reads compete for the same remaining 60 TPM."""
+    db = lab.redis
+    scripts = Path("shieldgate-gateway/src/main/resources/quota")
+    increase = (scripts / "increase.lua").read_text(encoding="utf-8")
+    settle = (scripts / "settle.lua").read_text(encoding="utf-8")
+    key = window(lab, "increase")
+    group = f"sg:{{increase:{lab.model}}}:"
+    policy, active = group + "policy", group + "active"
+    receipts = [key + ":a", key + ":b"]
+    seed = db.pipeline()
+    seed.hset(key, mapping={"rpm": 2, "tpm": 200}).expire(key, 300)
+    seed.hset(policy, "tpm", 260).expire(policy, 300)
+    for receipt in receipts:
+        seed.set(receipt, 100, ex=120).zadd(active, {receipt: db.time()[0] + 120})
+    seed.expire(active, 120).execute()
+
+    def grow(receipt):
+        return db.eval(increase, 4, key, receipt, policy, active, 160, 1000)
+
+    db.zadd(active, {receipts[0]: db.time()[0] - 1})
+    assert grow(receipts[0]) == -4
+    db.zadd(active, {receipts[0]: db.time()[0] + 120})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(grow, receipts))
+    assert sorted(results) == [-2, 1]
+    accepted = receipts[results.index(1)]
+    refused = receipts[results.index(-2)]
+    assert grow(accepted) == 1 and 0 < db.ttl(accepted) <= 120
+    assert db.hmget(key, "rpm", "tpm") == ["2", "260"] and db.zcard(active) == 2
+    assert db.eval(settle, 4, key, refused, policy, active, -1, 1000) == 1
+    assert grow(refused) == -4
+    assert db.eval(settle, 4, key, accepted, policy, active, -2, 1000) == 3
+    assert db.get(accepted) == "pending:160" and grow(accepted) == -4
+    assert db.eval(settle, 4, key, accepted, policy, active, 130, 1000) == 1
+    assert db.hmget(key, "rpm", "tpm", "missing_usage") == ["1", "130", "0"] and db.zcard(active) == 0
+    print("PASS concurrent TPM increases, idempotent retry, receipt TTL, release and pending reconciliation")
+
+
 def quota(lab):
     db = lab.redis
-    replica = lab.start_gateway("replica", SHIELDGATE_LAB_ENABLED="false", SHIELDGATE_MAX_STREAMS=6)
+    fixtures = start_tool_fixtures(lab)
+    replica = lab.start_gateway("replica", SHIELDGATE_LAB_ENABLED="false", SHIELDGATE_MAX_STREAMS=6,
+                                SHIELDGATE_GUARD_URL=fixtures, SHIELDGATE_MCP_URL=fixtures)
     lab.ready("replica", replica + "/actuator/health")
     assert lab.client.get(replica + "/api/chat").status_code == 404
     expect(lab.post("warm", url=replica, tenant="warm"))
+    tool_review(lab, replica, fixtures)
+    increase_race(lab)
     # Seed only this run's randomly named window. Keep each test far from its boundary.
     if db.time()[0] % 60 > 52:
         time.sleep(61 - db.time()[0] % 60)
@@ -214,6 +334,7 @@ def quota(lab):
     time.sleep(0.5)
     expect(lab.post("freed", url=replica, tenant="slots"))
     lab.stop("replica")
+    lab.stop("tool_fixtures")
     print("PASS 6 active slots, seventh rejected, capacity recovered after cancellation")
     print("PASS two gateways shared final RPM (1/12), independent TPM, previous minute, overage, duplicate and refund")
 

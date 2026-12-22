@@ -87,11 +87,11 @@ class StreamTest(unittest.TestCase):
     USAGE = 'data: {"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}\n\n'
     DONE = 'data: [DONE]\n\n'
 
-    def deliver(self, data, status=200):
+    def deliver(self, data, status=200, content_type="text/event-stream"):
         def respond(request):
             self.assertEqual(str(request.url), "http://127.0.0.1:12345/v1/chat/completions")
             self.assertEqual(json.loads(request.content), lab.payload("hello", max_tokens=64))
-            return httpx.Response(status, text=data)
+            return httpx.Response(status, text=data, headers={"Content-Type": content_type})
 
         with httpx.Client(transport=httpx.MockTransport(respond)) as client, \
                 contextlib.redirect_stdout(io.StringIO()) as output:
@@ -116,4 +116,13 @@ class StreamTest(unittest.TestCase):
         passed, output = self.deliver('data: {"error":{"code":"model_insufficient_balance"}}\n\n', 502)
         self.assertFalse(passed)
         self.assertIn("余额不足", output)
+        self.assertNotIn("[DONE]", output)
+
+    def test_pre_stream_json_error_uses_safe_hint_without_printing_provider_message(self):
+        data = json.dumps({"error": {"code": "model_insufficient_balance", "type": "server_error",
+                                     "message": "private provider details"}})
+        passed, output = self.deliver(data, 502, "application/json; charset=utf-8")
+        self.assertFalse(passed)
+        self.assertIn("余额不足", output)
+        self.assertNotIn("private provider details", output)
         self.assertNotIn("[DONE]", output)

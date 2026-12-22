@@ -9,6 +9,7 @@ import jwt
 from fastapi import FastAPI, HTTPException, Request, Response
 
 VERSION = "2025-11-25"
+IAT_SKEW_SECONDS = 3
 TICKETS = {
     "SG-1001": ("support", "SG-1001 已受理，回电 13800138000"),
     "SG-2001": ("finance", "SG-2001 发票已核验，联系 finance@example.test"),
@@ -31,8 +32,8 @@ TOOLS = {
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.key = os.environ.get("SHIELDGATE_MCP_SECRET", "")
-    if len(app.state.key.encode()) < 32:
-        raise RuntimeError("Set a dedicated SHIELDGATE_MCP_SECRET (at least 32 bytes)")
+    if len(app.state.key.encode()) < 32 or any(c.isspace() for c in app.state.key):
+        raise RuntimeError("Set a dedicated SHIELDGATE_MCP_SECRET (at least 32 bytes, no whitespace)")
     app.state.executed = 0
     app.state.replay = ReplayCache()
     yield
@@ -66,17 +67,19 @@ class ReplayCache:
 
 
 def authenticate(request: Request) -> dict:
-    auth = request.headers.get("authorization", "")
-    if not auth.startswith("Bearer "):
+    auth = request.headers.getlist("authorization")
+    if len(auth) != 1 or not auth[0].startswith("Bearer "):
         raise HTTPException(401)
     try:
-        claims = jwt.decode(auth[7:], app.state.key, algorithms=["HS256"],
+        # Validate iat explicitly below. A global leeway would also relax exp and nbf.
+        claims = jwt.decode(auth[0][7:], app.state.key, algorithms=["HS256"],
                             issuer="https://gateway.shieldgate.local", audience="shieldgate-mcp",
-                            options={"require": ["exp", "sub", "iat", "jti", "scope", "tenant", "dept", "role"]})
+                            options={"verify_iat": False,
+                                     "require": ["exp", "sub", "iat", "jti", "scope", "tenant", "dept", "role"]})
     except (jwt.InvalidTokenError, TypeError, ValueError, OverflowError):
         raise HTTPException(401) from None
     if (type(claims["iat"]) is not int or type(claims["exp"]) is not int
-            or claims["iat"] > time.time() or not 0 < claims["exp"] - claims["iat"] <= 30
+            or claims["iat"] > time.time() + IAT_SKEW_SECONDS or not 0 < claims["exp"] - claims["iat"] <= 30
             or not isinstance(claims["jti"], str) or not 1 <= len(claims["jti"]) <= 128):
         raise HTTPException(401)
     if (claims["tenant"] != "demo" or claims["dept"] not in ("support", "finance")

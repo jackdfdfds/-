@@ -13,6 +13,8 @@ final class Conversation {
     private int output;
     private boolean complete = true;
     private int rounds;
+    // An authorized tool or a Redis reservation alone does not imply a model dispatch.
+    volatile boolean awaitingUsage;
     String finish = "stop";
     String tool = "none";
     String toolResult = "none";
@@ -31,10 +33,11 @@ final class Conversation {
             input += usage.prompt();
             output += usage.completion();
         }
+        awaitingUsage = false;
     }
 
     String auditedTokens() {
-        if (!complete || rounds == 0 || ("success".equals(toolResult) && rounds < 2)) return "unknown";
+        if (!complete || rounds == 0 || awaitingUsage) return "unknown";
         return Integer.toString(input + output);
     }
 

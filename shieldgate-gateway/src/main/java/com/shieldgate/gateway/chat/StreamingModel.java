@@ -8,7 +8,6 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import com.shieldgate.gateway.privacy.PrivacyAdvisor;
 import com.shieldgate.gateway.quota.Quota;
-import com.shieldgate.gateway.security.PromptGuard;
 import com.shieldgate.gateway.tools.McpTools;
 import org.springframework.ai.chat.messages.UserMessage;
 import org.springframework.ai.chat.model.ChatModel;
@@ -21,18 +20,17 @@ import reactor.core.publisher.Mono;
 /** Explicit OpenAI streaming subset. No provider SDK retries or automatic tool execution. */
 @Service
 public final class StreamingModel implements ChatModel {
+    private static final int TOOL_RESULT_ALLOWANCE = 128;
     // Keys only come from the two fixed local schemas, never from model-supplied names.
     private final Map<List<Map<String, Object>>, Integer> schemaTokens = new ConcurrentHashMap<>();
     private final ModelBackend backend;
     private final Quota quota;
     private final McpTools tools;
-    private final PromptGuard guard;
 
-    StreamingModel(ModelBackend backend, Quota quota, McpTools tools, PromptGuard guard) {
+    StreamingModel(ModelBackend backend, Quota quota, McpTools tools) {
         this.backend = backend;
         this.quota = quota;
         this.tools = tools;
-        this.guard = guard;
     }
 
     @Override public ChatResponse call(Prompt prompt) { throw new UnsupportedOperationException("stream only"); }
@@ -73,14 +71,18 @@ public final class StreamingModel implements ChatModel {
         int schema = definitions.isEmpty() ? 0
                 : schemaTokens.computeIfAbsent(definitions, d -> estimateText(Json.encode(d)));
         // Hold room for the redacted preview before executing the read-only tool.
-        int estimate = chat.maxTokens + estimateText(Json.encode(messages)) + schema + (first ? 0 : 128);
+        int estimate = chat.maxTokens + estimateText(Json.encode(messages)) + schema
+                + (first ? 0 : TOOL_RESULT_ALLOWANCE);
         var events = new ModelEvents();
         var preamble = new StringBuilder();
         return quota.<String>limit(chat.caller.tenant(), backend.model(), chat.id + (first ? ":1" : ":2"),
                 estimate, lease -> {
-            var ready = first ? Mono.<String>empty() : pendingTool;
+            // The tool publishes only after its checked, redacted content is in messages.
+            var ready = first ? Mono.<Void>empty() : pendingTool.flatMap(ignored ->
+                    quota.ensureTokens(lease, chat.maxTokens + estimateText(Json.encode(messages))));
             return ready.thenMany(Flux.defer(() -> backend.stream(chat.id, Json.MAPPER.writeValueAsBytes(body),
-                            lease::dispatch, lease::rejected)))
+                            () -> { lease.dispatch(); chat.awaitingUsage = true; },
+                            () -> { lease.rejected(); chat.awaitingUsage = false; })))
                     .map(event -> {
                         String part = events.accept(event);
                         if (events.usage() != null) lease.record(events.usage().total());
@@ -119,8 +121,7 @@ public final class StreamingModel implements ChatModel {
             messages.add(tool);
             var result = permitted.doOnSubscribe(s -> chat.toolResult = "started")
                     .doOnSuccess(r -> chat.toolResult = "success")
-                    .doOnError(e -> chat.toolResult = e instanceof Failure f && f.status() == 403 ? "denied" : "failed")
-                    .flatMap(r -> guard.check(r, false).thenReturn(r))
+                    .doOnError(e -> chat.toolResult = McpTools.failureResult(e))
                     .doOnNext(r -> tool.put("content", r));
             return round(chat, messages, result);
         }));
