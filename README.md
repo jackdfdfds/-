@@ -4,6 +4,8 @@
 
 Java 21 · Spring Boot 4.1.3 · Spring Cloud Gateway 5.0.5 · Spring AI 2.0.3 · Redis Lua · Resilience4j 2.3.0 · Python FastAPI
 
+**准备 Review 代码和复测功能？** 打开 [SG-012 功能报告](docs/lessons/SG-012.md)，从同部门工单和跨部门拒绝开始看。报告列出 25 个检查项、源码行号、输入与预期结果。用浏览器打开本地 [复测记录表](docs/review/SG-012.html) 可分别标记已审和测试结论，导出 Markdown。GitHub 上请先下载 HTML 文件。
+
 ## 第一次运行
 
 本地学习模式使用确定性的模拟模型、规则侧车、真实 Redis 和独立的 MCP 工单进程。它不会调用付费模型，也不需要填写 API Key。只用合成数据练习。
@@ -77,5 +79,6 @@ flowchart LR
 | [SG-009 · MCP 工单授权](docs/lessons/SG-009.md) | 为什么隐藏工具后仍要二次鉴权？ | 模拟业务已通过 |
 | [SG-010 · 压测与评测](docs/lessons/SG-010.md) | 分母、基线和硬件限制是什么？ | 短测已通过，稳态目标待验收 |
 | [SG-011 · 复盘与简历](docs/lessons/SG-011.md) | 如何用证据讲清设计取舍？ | 复盘练习已布置 |
+| [SG-012 · 功能报告与代码评审](docs/lessons/SG-012.md) | 如何从响应追到源码、计费和实际执行证据？ | 2026-12-22 本机复验通过，个人评审待完成 |
 
 [AI 编码、评审与 Git 流程](docs/ai-workflow.md) · [开源项目与设计调研](ShieldGate-开源项目调研与落地建议.md) · [原始分片实验](research/ChunkRestoreProbe.java) · [端到端验收脚本](scripts/verify.py)
