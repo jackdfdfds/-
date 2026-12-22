@@ -30,22 +30,20 @@ final class ModelEvents {
         JsonNode body = Json.MAPPER.readTree(event);
         JsonNode choices = body.path("choices");
         if (body.has("error") || !choices.isArray() || choices.size() > 1) throw Failure.upstream();
-        if (body.hasNonNull("usage")) {
-            if (usage != null || !choices.isEmpty() || finish == null) throw Failure.upstream();
-            var value = body.path("usage");
-            usage = new Usage(tokens(value, "prompt_tokens"), tokens(value, "completion_tokens"));
-            if (usage.total() < 1 || tokens(value, "total_tokens") != usage.total()) throw Failure.upstream();
+        if (choices.isEmpty()) {
+            // OpenAI-style providers and the local simulator send a separate usage event.
+            if (body.hasNonNull("usage")) recordUsage(body.path("usage"));
             return "";
         }
-        if (choices.isEmpty()) return "";
         JsonNode choice = choices.path(0);
         JsonNode delta = choice.path("delta");
         if (finish != null || !delta.isObject() || !zero(choice.path("index"))) throw Failure.upstream();
 
         String text = "";
         if (delta.hasNonNull("content")) {
-            if (!delta.path("content").isString() || callId != null) throw Failure.upstream();
+            if (!delta.path("content").isString()) throw Failure.upstream();
             text = delta.path("content").asString();
+            if (callId != null && !text.isEmpty()) throw Failure.upstream();
             characters += text.length();
             if (characters > 65536) throw Failure.upstream();
         }
@@ -54,7 +52,16 @@ final class ModelEvents {
             finish = choice.path("finish_reason").asString("");
             if (!Set.of("stop", "length", "tool_calls").contains(finish)) throw Failure.upstream();
         }
+        // DeepSeek attaches usage to the terminal choice, before [DONE].
+        if (body.hasNonNull("usage")) recordUsage(body.path("usage"));
         return text;
+    }
+
+    private void recordUsage(JsonNode value) {
+        if (usage != null || finish == null) throw Failure.upstream();
+        var measured = new Usage(tokens(value, "prompt_tokens"), tokens(value, "completion_tokens"));
+        if (measured.total() < 1 || tokens(value, "total_tokens") != measured.total()) throw Failure.upstream();
+        usage = measured;
     }
 
     private void collectTool(JsonNode calls) {

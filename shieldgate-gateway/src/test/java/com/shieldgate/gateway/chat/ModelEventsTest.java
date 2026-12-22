@@ -15,6 +15,54 @@ import reactor.test.StepVerifier;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ModelEventsTest {
+    private static final String USAGE =
+            "{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10,\"prompt_cache_hit_tokens\":0}";
+
+    @Test
+    void readsInlineDeepSeekUsageAndKeepsReasoningOutOfVisibleText() {
+        var events = new ModelEvents();
+        assertEquals("", events.accept("""
+                {"choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning_content":"internal"},
+                "finish_reason":null}],"usage":null}"""));
+        assertEquals("好", events.accept("""
+                {"choices":[{"index":0,"delta":{"content":"好"},"finish_reason":null}],"usage":null}"""));
+        assertEquals("", events.accept("""
+                {"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],"usage":%s}
+                """.formatted(USAGE)));
+        assertEquals(10, events.usage().total());
+        assertFalse(events.done());
+        assertEquals("", events.accept("[DONE]"));
+        assertTrue(events.done());
+    }
+
+    @Test
+    void acceptsSeparateUsageAndRejectsEarlyOrDuplicateAccounting() {
+        String receipt = "{\"choices\":[],\"usage\":" + USAGE + "}";
+        var events = new ModelEvents();
+        assertThrows(Failure.class, () -> events.accept(receipt));
+        assertThrows(Failure.class, () -> new ModelEvents().accept("""
+                {"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":null}],"usage":%s}
+                """.formatted(USAGE)));
+        events.accept("{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}");
+        events.accept(receipt);
+        assertEquals(10, events.usage().total());
+        assertThrows(Failure.class, () -> events.accept(receipt));
+    }
+
+    @Test
+    void acceptsEmptyContentOnToolFinishButNeverLeaksToolArguments() {
+        var events = new ModelEvents();
+        assertEquals("", events.accept("""
+                {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function",
+                "function":{"name":"get_ticket","arguments":"{}"}}]},"finish_reason":null}]}"""));
+        assertEquals("", events.accept("""
+                {"choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}],"usage":%s}
+                """.formatted(USAGE)));
+        assertEquals("", events.accept("[DONE]"));
+        assertEquals("get_ticket", events.tool());
+        assertEquals(10, events.usage().total());
+    }
+
     @Test
     void sseCodecReassemblesSplitUtf8CommentsMultipleEventsAndMultilineData() {
         byte[] wire = (": ping\r\ndata: {\"choices\":\r\ndata: [{\"index\":0,\"delta\":{\"content\":\"中文\"}}]}\r\n\r\n"
