@@ -16,6 +16,8 @@ Java 21 · Spring Boot 4.1.3 · Spring Cloud Gateway 5.0.5 · Spring AI 2.0.3 ·
 .\scripts\run.ps1 -Mode demo -Role manager
 ```
 
+如果弹出记事本并看到 `[CmdletBinding()]`，说明 Windows 打开了脚本源码。请在项目文件夹的地址栏输入 `powershell` 回车，再把上面的命令粘贴到终端。详见 [SG-012 启动答疑](docs/lessons/SG-012.md#启动脚本时弹出记事本)。
+
 脚本会构建两个 Java 应用，在 `.venv` 安装 Python 依赖，生成临时签名密钥，再用随机回环端口启动四个进程。已构建且源码未变可加 `-SkipBuild`。多个 JDK 并存时传 `-JdkHome "你的 JDK 21 目录"`，或把路径单独写到被忽略的 `.local/jdk-home.txt`。全局 Maven 镜像失效时可加 `-UseCentral`。
 
 | 在交互窗口输入 | 观察结果 |
